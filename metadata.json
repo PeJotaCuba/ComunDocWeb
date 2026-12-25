@@ -1,0 +1,6 @@
+{
+  "name": "ComunDoc Admin",
+  "description": "Panel privado de carga, validación determinista y publicación documental para el catálogo Convex de ComunDoc.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

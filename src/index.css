@@ -1,0 +1,59 @@
+@import "tailwindcss";
+
+@theme {
+  --color-canvas: #FAF8F4;
+  --color-surface: #FFFFFF;
+  --color-surface-muted: #F3F0E9;
+  --color-border: #E0DBD0;
+  --color-border-strong: #C9C2B3;
+  --color-ink: #17202E;
+  --color-ink-muted: #525E70;
+  --color-ink-subtle: #6D7787;
+  --color-brand: #0C3168;
+  --color-brand-hover: #09244D;
+  --color-brand-soft: #EDF2F8;
+  --color-accent: #C9363F;
+  --color-accent-hover: #A92A32;
+  --color-accent-soft: #FCEEEF;
+  --color-ok: #176A45;
+  --color-ok-soft: #ECF6F0;
+  --color-warn: #8A5306;
+  --color-warn-soft: #FBF4E7;
+
+  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+}
+
+@layer base {
+  html {
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+  }
+
+  *:focus-visible {
+    outline: 2px solid var(--color-brand);
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

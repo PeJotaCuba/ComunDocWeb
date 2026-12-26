@@ -1,15 +1,18 @@
-import type { DeviceSecurityStatus } from '../types/comundoc.ts';
+import type { DeviceLimitValue, DeviceSecurityStatus } from '../types/comundoc.ts';
 
 export const SECURITY_PENDING_MESSAGE =
   'Seguridad pendiente de configuración del servidor';
 
 export type SecurityGateBlockReason =
   | 'SERVER_UNAVAILABLE'
-  | 'NOT_ENFORCED'
+  | 'NOT_CONFIGURED'
   | 'ORIGIN_NOT_CONFIGURED'
+  | 'RECOVERY_KEY_NOT_CONFIGURED'
   | 'PREVIEW_OR_LOCAL_ORIGIN'
   | 'ORIGIN_MISMATCH'
   | 'INSECURE_ORIGIN';
+
+export type ServerEnforcementMode = 'strict' | 'transition';
 
 export interface SecurityGateEvaluation {
   allowed: boolean;
@@ -17,6 +20,11 @@ export interface SecurityGateEvaluation {
   message?: string;
   detail?: string;
   allowedOrigin?: string;
+  enforcementMode?: ServerEnforcementMode;
+  deviceEnrolled?: boolean;
+  activeDeviceCount?: number;
+  maxActiveDevices?: DeviceLimitValue;
+  mustChangePassword?: boolean;
 }
 
 export function normalizeHttpsOrigin(raw?: string): string | null {
@@ -25,6 +33,7 @@ export function normalizeHttpsOrigin(raw?: string): string | null {
     const parsed = new URL(raw.trim());
     if (parsed.protocol !== 'https:') return null;
     if (parsed.pathname !== '/' && parsed.pathname !== '') return null;
+    if (parsed.search || parsed.hash) return null;
     return parsed.origin;
   } catch {
     return null;
@@ -66,8 +75,13 @@ export interface EvaluateOriginOptions {
 
 /**
  * Validación fail-closed del entorno y del contrato de seguridad del servidor.
- * Compara EXCLUSIVAMENTE contra el `allowedOrigin` exacto devuelto por Convex
+ * Compara EXCLUSIVAMENTE contra `allowedOrigin` exacto devuelto por Convex,
+ * exige que `configured === true` (origen + clave de recuperación de 22 dígitos),
  * y rechaza previews efímeros y localhost en producción.
+ *
+ * En modo transición (`enforcementEnabled: false` con servidor configurado y origen exacto),
+ * permite el acceso web únicamente vía DeviceAuth completo + firmas P-256 para facilitar
+ * el primer enrolamiento de forma segura sin desactivar ni debilitar el cliente.
  */
 export function evaluateDeviceSecurityGate(
   status: DeviceSecurityStatus | null,
@@ -86,18 +100,33 @@ export function evaluateDeviceSecurityGate(
     };
   }
 
-  if (
-    typeof status.configured !== 'boolean' ||
-    typeof status.enforcementEnabled !== 'boolean' ||
-    !status.configured ||
-    !status.enforcementEnabled
-  ) {
+  if (status.allowedOriginConfigured === false) {
     return {
       allowed: false,
-      reason: 'NOT_ENFORCED',
+      reason: 'ORIGIN_NOT_CONFIGURED',
       message: SECURITY_PENDING_MESSAGE,
       detail:
-        'La protección criptográfica de único navegador no está activa en Convex.',
+        'Falta configurar el Secret COMUNDOC_ADMIN_ALLOWED_ORIGIN con el dominio HTTPS definitivo en Convex.',
+    };
+  }
+
+  if (status.recoveryKeyConfigured === false) {
+    return {
+      allowed: false,
+      reason: 'RECOVERY_KEY_NOT_CONFIGURED',
+      message: SECURITY_PENDING_MESSAGE,
+      detail:
+        'Falta configurar el Secret COMUNDOC_ADMIN_DEVICE_RECOVERY_KEY (22 dígitos) en Convex.',
+    };
+  }
+
+  if (typeof status.configured !== 'boolean' || !status.configured) {
+    return {
+      allowed: false,
+      reason: 'NOT_CONFIGURED',
+      message: SECURITY_PENDING_MESSAGE,
+      detail:
+        'La configuración obligatoria de DeviceAuth en Convex aún está incompleta.',
     };
   }
 
@@ -168,5 +197,10 @@ export function evaluateDeviceSecurityGate(
   return {
     allowed: true,
     allowedOrigin: normalizedAllowed,
+    enforcementMode: status.enforcementEnabled ? 'strict' : 'transition',
+    deviceEnrolled: status.deviceEnrolled,
+    activeDeviceCount: status.activeDeviceCount,
+    maxActiveDevices: status.maxActiveDevices,
+    mustChangePassword: status.mustChangePassword,
   };
 }

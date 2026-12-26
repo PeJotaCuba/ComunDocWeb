@@ -57,10 +57,38 @@ export interface UpsertCategoryArgs {
   status: 'publicado';
 }
 
+export type DeviceLimitValue = 1 | 2 | 3;
+
 export interface DeviceSecurityStatus {
   configured: boolean;
   enforcementEnabled: boolean;
+  allowedOriginConfigured?: boolean;
+  recoveryKeyConfigured?: boolean;
   allowedOrigin?: string;
+  deviceEnrolled?: boolean;
+  activeDeviceCount?: number;
+  maxActiveDevices?: DeviceLimitValue;
+  mustChangePassword?: boolean;
+}
+
+export interface AuthorizedDeviceSummary {
+  deviceId: string;
+  label: string;
+  allowedOrigin: string;
+  status: 'active' | 'revoked';
+  enrolledAt: number;
+  lastUsedAt: number;
+  revokedAt: number | null;
+  revokedReason: string | null;
+  isCurrent: boolean;
+}
+
+export interface AuthorizedDevicesListResult {
+  maxActiveDevices: DeviceLimitValue;
+  maxAllowedLimit: 3;
+  activeDeviceCount: number;
+  currentDeviceId: string;
+  devices: AuthorizedDeviceSummary[];
 }
 
 export interface DeviceChallengeResult {
@@ -85,7 +113,7 @@ export interface AdminSession {
   username: string;
   mustChangePassword: boolean;
   expiresAt: number;
-  passwordChangedAt?: number;
+  passwordChangedAt?: number | null;
   deviceId: string;
   pinConfigured: boolean;
   passwordConfigured: boolean;
@@ -95,7 +123,7 @@ export interface DeviceSignInArgs {
   username: string;
   credential: string;
   credentialType: CredentialType;
-  publicKeyJwk: string;
+  devicePublicKeyJwk: string;
   origin: string;
   challengeId: string;
   signature: string;
@@ -106,7 +134,7 @@ export interface DeviceRecoverArgs {
   username: string;
   credential: string;
   credentialType: CredentialType;
-  publicKeyJwk: string;
+  devicePublicKeyJwk: string;
   origin: string;
   challengeId: string;
   signature: string;
@@ -123,13 +151,14 @@ export interface UpdateCredentialArgs {
 }
 
 export interface SessionStatusResult {
+  authenticated?: boolean;
   valid?: boolean;
   active?: boolean;
   username?: string;
   mustChangePassword?: boolean;
   expiresAt?: number;
-  passwordChangedAt?: number;
-  deviceId?: string;
+  passwordChangedAt?: number | null;
+  deviceId?: string | null;
   pinConfigured?: boolean;
   passwordConfigured?: boolean;
 }

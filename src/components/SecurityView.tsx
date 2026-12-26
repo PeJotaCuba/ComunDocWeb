@@ -1,10 +1,12 @@
-import { useState, type FormEvent } from 'react';
-import { Download } from 'lucide-react';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Download, RefreshCw } from 'lucide-react';
 import {
   OFFICIAL_ICON_PATH,
   type AdminSession,
+  type AuthorizedDevicesListResult,
   type ConcreteCredentialType,
   type CredentialType,
+  type DeviceLimitValue,
 } from '../types/comundoc.ts';
 import {
   PASSWORD_MIN_LENGTH,
@@ -15,12 +17,24 @@ import {
 } from '../lib/credentialPolicy.ts';
 import { formatDateTime } from '../lib/validation.ts';
 import type { PWAInstallState } from '../lib/usePWAInstall.ts';
+import type { ServerEnforcementMode } from '../lib/originPolicy.ts';
 
 interface SecurityViewProps {
   session: AdminSession;
   allowedOrigin?: string;
+  enforcementMode?: ServerEnforcementMode;
   mandatoryPasswordChange?: boolean;
   pwaInstall?: PWAInstallState;
+  devicesData?: AuthorizedDevicesListResult | null;
+  devicesLoading?: boolean;
+  devicesError?: string;
+  onRefreshDevices?: () => void;
+  onUpdateDeviceLimit?: (params: {
+    maxActiveDevices: DeviceLimitValue;
+    revokeDeviceIds?: string[];
+  }) => Promise<void>;
+  onRevokeDevice?: (targetDeviceId: string) => Promise<void>;
+  onRenameDevice?: (targetDeviceId: string, label: string) => Promise<void>;
   onUpdateCredential: (params: {
     currentCredential: string;
     currentCredentialType: CredentialType;
@@ -33,8 +47,16 @@ interface SecurityViewProps {
 export function SecurityView({
   session,
   allowedOrigin,
+  enforcementMode,
   mandatoryPasswordChange = false,
   pwaInstall,
+  devicesData,
+  devicesLoading = false,
+  devicesError,
+  onRefreshDevices,
+  onUpdateDeviceLimit,
+  onRevokeDevice,
+  onRenameDevice,
   onUpdateCredential,
   onSignOut,
 }: SecurityViewProps) {
@@ -55,6 +77,128 @@ export function SecurityView({
   const [pwdBusy, setPwdBusy] = useState(false);
   const [pwdError, setPwdError] = useState<string | null>(null);
   const [pwdSuccess, setPwdSuccess] = useState<string | null>(null);
+
+  // Estado gestión de navegadores autorizados (1 a 3)
+  const serverLimit: DeviceLimitValue = devicesData?.maxActiveDevices ?? 3;
+  const [selectedLimit, setSelectedLimit] = useState<DeviceLimitValue>(serverLimit);
+  const [selectedRevokeIds, setSelectedRevokeIds] = useState<string[]>([]);
+  const [deviceActionBusy, setDeviceActionBusy] = useState(false);
+  const [deviceActionError, setDeviceActionError] = useState<string | null>(null);
+  const [deviceActionSuccess, setDeviceActionSuccess] = useState<string | null>(null);
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [editingDeviceId, setEditingDeviceId] = useState<string | null>(null);
+  const [editingLabel, setEditingLabel] = useState('');
+  const [showRevokedHistory, setShowRevokedHistory] = useState(false);
+
+  useEffect(() => {
+    setSelectedLimit(devicesData?.maxActiveDevices ?? 3);
+    setSelectedRevokeIds([]);
+    setConfirmRevokeId(null);
+  }, [devicesData]);
+
+  const activeDevices = (devicesData?.devices ?? []).filter(
+    (d) => d.status === 'active'
+  );
+  const revokedDevices = (devicesData?.devices ?? []).filter(
+    (d) => d.status === 'revoked'
+  );
+
+  const excessDevicesNeeded = Math.max(0, activeDevices.length - selectedLimit);
+  const remainingAfterSelection = activeDevices.length - selectedRevokeIds.length;
+  const hasLimitOrRevokeChanges =
+    selectedLimit !== serverLimit || selectedRevokeIds.length > 0;
+  const canApplyLimit =
+    Boolean(onUpdateDeviceLimit) &&
+    !deviceActionBusy &&
+    hasLimitOrRevokeChanges &&
+    remainingAfterSelection <= selectedLimit;
+
+  const toggleRevokeSelection = (deviceId: string) => {
+    setDeviceActionError(null);
+    setDeviceActionSuccess(null);
+    setSelectedRevokeIds((prev) =>
+      prev.includes(deviceId)
+        ? prev.filter((id) => id !== deviceId)
+        : [...prev, deviceId]
+    );
+  };
+
+  const handleApplyDeviceLimit = async () => {
+    if (!onUpdateDeviceLimit || !canApplyLimit) return;
+    setDeviceActionError(null);
+    setDeviceActionSuccess(null);
+    setDeviceActionBusy(true);
+    try {
+      await onUpdateDeviceLimit({
+        maxActiveDevices: selectedLimit,
+        revokeDeviceIds:
+          selectedRevokeIds.length > 0 ? selectedRevokeIds : undefined,
+      });
+      setSelectedRevokeIds([]);
+      setDeviceActionSuccess(
+        selectedRevokeIds.length > 0
+          ? `Límite actualizado a ${selectedLimit} navegador(es) y ${selectedRevokeIds.length} navegador(es) revocado(s).`
+          : `Límite actualizado a ${selectedLimit} navegador(es) autorizado(s).`
+      );
+    } catch (err) {
+      setDeviceActionError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo actualizar el límite de navegadores.'
+      );
+    } finally {
+      setDeviceActionBusy(false);
+    }
+  };
+
+  const handleConfirmSingleRevoke = async (targetDeviceId: string) => {
+    if (!onRevokeDevice) return;
+    setDeviceActionError(null);
+    setDeviceActionSuccess(null);
+    setDeviceActionBusy(true);
+    try {
+      await onRevokeDevice(targetDeviceId);
+      setConfirmRevokeId(null);
+      setDeviceActionSuccess(
+        'Navegador revocado. Sus sesiones activas fueron cerradas en el servidor.'
+      );
+    } catch (err) {
+      setDeviceActionError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo revocar el navegador seleccionado.'
+      );
+    } finally {
+      setDeviceActionBusy(false);
+    }
+  };
+
+  const handleSaveRename = async (e: FormEvent, targetDeviceId: string) => {
+    e.preventDefault();
+    if (!onRenameDevice) return;
+    const cleaned = editingLabel.replace(/\s+/g, ' ').trim();
+    if (!cleaned) {
+      setDeviceActionError('El nombre del navegador no puede quedar vacío.');
+      return;
+    }
+    setDeviceActionError(null);
+    setDeviceActionSuccess(null);
+    setDeviceActionBusy(true);
+    try {
+      await onRenameDevice(targetDeviceId, cleaned);
+      setEditingDeviceId(null);
+      setEditingLabel('');
+      setDeviceActionSuccess('Nombre del navegador actualizado.');
+    } catch (err) {
+      setDeviceActionError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo guardar el nombre del navegador.'
+      );
+    } finally {
+      setDeviceActionBusy(false);
+    }
+  };
 
   const handlePinSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -339,7 +483,7 @@ export function SecurityView({
             {allowedOrigin || '—'}
           </p>
         </div>
-        <div className="space-y-1 border-t border-[#E0DBD0] pt-4 md:col-span-2 lg:col-span-4">
+        <div className="space-y-1 border-t border-[#E0DBD0] pt-4 md:col-span-2 lg:col-span-3">
           <p className="text-xs text-[#525E70]">
             Navegador vinculado (SHA-256 de SPKI público; la clave privada no es
             exportable)
@@ -348,6 +492,324 @@ export function SecurityView({
             {session.deviceId}
           </p>
         </div>
+        <div className="space-y-1 border-t border-[#E0DBD0] pt-4">
+          <p className="text-xs text-[#525E70]">Modo de cumplimiento</p>
+          <p className="text-sm font-medium text-[#17202E]">
+            {enforcementMode === 'strict'
+              ? 'Estricto activo'
+              : enforcementMode === 'transition'
+                ? 'Transición segura'
+                : 'Verificado'}
+          </p>
+        </div>
+      </section>
+
+      {enforcementMode === 'transition' && (
+        <div
+          role="status"
+          className="border border-[#C59B27]/40 bg-[#FDF8EA] px-4 py-3 text-xs leading-relaxed text-[#6E530B]"
+        >
+          Tu navegador ya está protegido con DeviceAuth. Cuando hayas confirmado el
+          acceso desde tu dominio definitivo y actualizado la contraseña inicial, configura{' '}
+          <span className="font-mono font-semibold">
+            COMUNDOC_ADMIN_DEVICE_ENFORCEMENT=strict
+          </span>{' '}
+          en los Secrets del proyecto Convex <span className="font-mono">famous-emu-297</span>{' '}
+          para bloquear cualquier método heredado en el servidor.
+        </div>
+      )}
+
+      <section className="space-y-5 border border-[#E0DBD0] bg-white p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#E0DBD0] pb-4">
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold text-[#17202E]">
+              Navegadores autorizados y límite de acceso
+            </h2>
+            <p className="text-xs leading-relaxed text-[#525E70]">
+              El administrador decide cuántos navegadores pueden usar esta cuenta
+              simultáneamente (1, 2 o máximo 3) y cuáles conservar o revocar.
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            {devicesData && (
+              <span className="text-xs font-medium text-[#17202E] tabular-nums">
+                {devicesData.activeDeviceCount} de {devicesData.maxActiveDevices}{' '}
+                activos · tope máximo 3
+              </span>
+            )}
+            {onRefreshDevices && (
+              <button
+                type="button"
+                onClick={onRefreshDevices}
+                disabled={devicesLoading || deviceActionBusy}
+                className="inline-flex items-center gap-1.5 border border-[#C9C2B3] bg-white px-3 py-1.5 text-xs font-medium text-[#17202E] hover:bg-[#F3F0E9] disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${devicesLoading ? 'animate-spin' : ''}`}
+                />
+                Actualizar
+              </button>
+            )}
+          </div>
+        </div>
+
+        {(devicesError || deviceActionError) && (
+          <div
+            role="alert"
+            className="border border-[#C9363F]/30 bg-[#FCEEEF] px-3 py-2 text-xs text-[#8E1F27]"
+          >
+            {deviceActionError || devicesError}
+          </div>
+        )}
+
+        {deviceActionSuccess && (
+          <div
+            role="status"
+            className="border border-[#176A45]/25 bg-[#ECF6F0] px-3 py-2 text-xs text-[#176A45]"
+          >
+            {deviceActionSuccess}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-end justify-between gap-4 border border-[#E0DBD0] bg-[#FAF8F4] p-4">
+          <div className="space-y-2">
+            <span className="block text-xs font-medium text-[#17202E]">
+              Límite permitido de navegadores activos
+            </span>
+            <div className="inline-grid grid-cols-3 gap-1 bg-[#E7E1D5] p-1">
+              {([1, 2, 3] as const).map((limitValue) => (
+                <button
+                  key={limitValue}
+                  type="button"
+                  disabled={deviceActionBusy || devicesLoading}
+                  onClick={() => {
+                    setDeviceActionError(null);
+                    setDeviceActionSuccess(null);
+                    setSelectedLimit(limitValue);
+                  }}
+                  className={`px-3 py-1.5 text-xs font-medium transition-colors tabular-nums ${
+                    selectedLimit === limitValue
+                      ? 'bg-white text-[#0C3168]'
+                      : 'text-[#525E70] hover:text-[#17202E]'
+                  }`}
+                >
+                  {limitValue === 1
+                    ? '1 navegador'
+                    : `${limitValue} navegadores`}
+                </button>
+              ))}
+            </div>
+            <p className="text-[11px] leading-relaxed text-[#525E70]">
+              {excessDevicesNeeded > 0
+                ? `Tienes ${activeDevices.length} navegadores activos. Marca al menos ${excessDevicesNeeded} navegador(es) distinto(s) al actual en la lista para revocar al aplicar el límite de ${selectedLimit}.`
+                : 'Al bajar el límite por debajo de los navegadores activos actuales, podrás elegir exactamente cuáles revocar y cuáles conservar.'}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={!canApplyLimit}
+            onClick={() => void handleApplyDeviceLimit()}
+            className="bg-[#0C3168] px-4 py-2 text-xs font-medium text-white hover:bg-[#09244D] disabled:opacity-50"
+          >
+            {deviceActionBusy
+              ? 'Firmando y aplicando...'
+              : selectedRevokeIds.length > 0
+                ? `Aplicar límite (${selectedLimit}) y revocar (${selectedRevokeIds.length})`
+                : `Guardar límite (${selectedLimit})`}
+          </button>
+        </div>
+
+        {devicesLoading && !devicesData ? (
+          <p className="py-4 text-xs text-[#525E70]">
+            Cargando navegadores vinculados...
+          </p>
+        ) : activeDevices.length === 0 ? (
+          <p className="py-2 text-xs text-[#525E70]">
+            No hay navegadores activos registrados en la respuesta actual.
+          </p>
+        ) : (
+          <div className="divide-y divide-[#E0DBD0] border border-[#E0DBD0]">
+            {activeDevices.map((device) => {
+              const checkedForRevoke = selectedRevokeIds.includes(device.deviceId);
+              const isEditing = editingDeviceId === device.deviceId;
+              const isConfirmingRevoke = confirmRevokeId === device.deviceId;
+
+              return (
+                <div
+                  key={device.deviceId}
+                  className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="flex min-w-0 items-start gap-3">
+                    <input
+                      type="checkbox"
+                      aria-label={`Seleccionar ${device.label} para revocar`}
+                      disabled={device.isCurrent || deviceActionBusy}
+                      checked={checkedForRevoke}
+                      onChange={() => toggleRevokeSelection(device.deviceId)}
+                      className="mt-1 h-4 w-4 shrink-0 accent-[#C9363F] disabled:opacity-40"
+                    />
+                    <div className="min-w-0 space-y-1">
+                      {isEditing ? (
+                        <form
+                          onSubmit={(e) => void handleSaveRename(e, device.deviceId)}
+                          className="flex flex-wrap items-center gap-2"
+                        >
+                          <input
+                            type="text"
+                            maxLength={48}
+                            value={editingLabel}
+                            onChange={(e) => setEditingLabel(e.target.value)}
+                            disabled={deviceActionBusy}
+                            className="border border-[#C9C2B3] bg-white px-2.5 py-1 text-xs text-[#17202E]"
+                            placeholder="Ej. Portátil oficina"
+                          />
+                          <button
+                            type="submit"
+                            disabled={deviceActionBusy}
+                            className="bg-[#0C3168] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#09244D]"
+                          >
+                            Guardar
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deviceActionBusy}
+                            onClick={() => {
+                              setEditingDeviceId(null);
+                              setEditingLabel('');
+                            }}
+                            className="border border-[#C9C2B3] bg-white px-2.5 py-1 text-xs text-[#17202E] hover:bg-[#F3F0E9]"
+                          >
+                            Cancelar
+                          </button>
+                        </form>
+                      ) : (
+                        <div className="flex flex-wrap items-baseline gap-2">
+                          <span className="text-sm font-semibold text-[#17202E]">
+                            {device.label}
+                          </span>
+                          {device.isCurrent && (
+                            <span className="text-xs font-semibold text-[#176A45]">
+                              · Navegador actual
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      <p
+                        title={device.deviceId}
+                        className="font-mono text-[11px] text-[#525E70]"
+                      >
+                        ID: {device.deviceId.slice(0, 12)}…{device.deviceId.slice(-8)}
+                        <span aria-hidden="true"> · </span>
+                        {device.allowedOrigin}
+                      </p>
+
+                      <p className="text-[11px] text-[#6D7787] tabular-nums">
+                        Registrado: {formatDateTime(device.enrolledAt)}
+                        <span aria-hidden="true"> · </span>
+                        Último uso: {formatDateTime(device.lastUsedAt)}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    {!isEditing && onRenameDevice && (
+                      <button
+                        type="button"
+                        disabled={deviceActionBusy}
+                        onClick={() => {
+                          setEditingDeviceId(device.deviceId);
+                          setEditingLabel(device.label);
+                          setConfirmRevokeId(null);
+                        }}
+                        className="border border-[#C9C2B3] bg-white px-3 py-1.5 text-xs font-medium text-[#17202E] hover:bg-[#F3F0E9] disabled:opacity-50"
+                      >
+                        Renombrar
+                      </button>
+                    )}
+
+                    {!device.isCurrent && onRevokeDevice && (
+                      isConfirmingRevoke ? (
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={deviceActionBusy}
+                            onClick={() =>
+                              void handleConfirmSingleRevoke(device.deviceId)
+                            }
+                            className="bg-[#C9363F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#A92A32] disabled:opacity-50"
+                          >
+                            Confirmar revocación
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deviceActionBusy}
+                            onClick={() => setConfirmRevokeId(null)}
+                            className="border border-[#C9C2B3] bg-white px-3 py-1.5 text-xs text-[#17202E] hover:bg-[#F3F0E9]"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={deviceActionBusy}
+                          onClick={() => {
+                            setConfirmRevokeId(device.deviceId);
+                            setEditingDeviceId(null);
+                          }}
+                          className="border border-[#C9363F]/40 bg-white px-3 py-1.5 text-xs font-medium text-[#C9363F] hover:bg-[#FCEEEF] disabled:opacity-50"
+                        >
+                          Revocar
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {revokedDevices.length > 0 && (
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setShowRevokedHistory((prev) => !prev)}
+              className="text-xs font-medium text-[#525E70] underline hover:text-[#17202E]"
+            >
+              {showRevokedHistory
+                ? `Ocultar historial de navegadores revocados (${revokedDevices.length})`
+                : `Ver historial de navegadores revocados (${revokedDevices.length})`}
+            </button>
+            {showRevokedHistory && (
+              <div className="mt-3 divide-y divide-[#E0DBD0] border border-[#E0DBD0] bg-[#FAF8F4]">
+                {revokedDevices.map((device) => (
+                  <div
+                    key={`${device.deviceId}-${device.revokedAt ?? device.enrolledAt}`}
+                    className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs text-[#525E70]"
+                  >
+                    <div>
+                      <span className="font-medium text-[#17202E]">
+                        {device.label}
+                      </span>
+                      <span aria-hidden="true"> · </span>
+                      <span className="font-mono text-[11px]">
+                        {device.deviceId.slice(0, 12)}…{device.deviceId.slice(-8)}
+                      </span>
+                    </div>
+                    <div className="text-[11px] tabular-nums">
+                      Revocado:{' '}
+                      {device.revokedAt ? formatDateTime(device.revokedAt) : '—'}
+                      {device.revokedReason ? ` · ${device.revokedReason}` : ''}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       {pwaInstall && (

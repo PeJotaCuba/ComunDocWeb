@@ -53,6 +53,9 @@ export function LoginView({
 
   const [pendingDeviceId, setPendingDeviceId] = useState<string | null>(null);
   const [enrollmentAccepted, setEnrollmentAccepted] = useState(false);
+  const [recoverReason, setRecoverReason] = useState<'limit_reached' | 'mismatch'>(
+    'mismatch'
+  );
 
   const [recoveryKey, setRecoveryKey] = useState('');
   const [showRecoveryKey, setShowRecoveryKey] = useState(false);
@@ -90,8 +93,9 @@ export function LoginView({
         setEnrollmentAccepted(false);
         setMode('enroll');
         setError(null);
-      } else if (code === 'DEVICE_MISMATCH') {
+      } else if (code === 'DEVICE_LIMIT_REACHED' || code === 'DEVICE_MISMATCH') {
         setPendingDeviceId(err instanceof DeviceAuthError ? err.deviceId || null : null);
+        setRecoverReason(code === 'DEVICE_LIMIT_REACHED' ? 'limit_reached' : 'mismatch');
         setRecoveryKey('');
         setMode('recover');
         setError(null);
@@ -110,7 +114,7 @@ export function LoginView({
   const handleEnrollmentSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!enrollmentAccepted) {
-      setError('Debes confirmar el registro de este navegador como dispositivo único.');
+      setError('Debes confirmar el registro de este navegador autorizado.');
       return;
     }
     setSubmitting(true);
@@ -126,7 +130,8 @@ export function LoginView({
       clearSensitiveInputs();
     } catch (err) {
       const code = detectDeviceAuthErrorCode(err);
-      if (code === 'DEVICE_MISMATCH') {
+      if (code === 'DEVICE_LIMIT_REACHED' || code === 'DEVICE_MISMATCH') {
+        setRecoverReason(code === 'DEVICE_LIMIT_REACHED' ? 'limit_reached' : 'mismatch');
         setRecoveryKey('');
         setMode('recover');
         setError(null);
@@ -327,6 +332,15 @@ export function LoginView({
                 </p>
               </div>
 
+              {securityGate?.enforcementMode === 'transition' && (
+                <div className="mb-5 border border-[#C59B27]/40 bg-[#FDF8EA] px-3.5 py-2.5 text-xs leading-relaxed text-[#6E530B]">
+                  Servidor en transición segura: este panel exige DeviceAuth y firma
+                  criptográfica del navegador desde ahora. Activa{' '}
+                  <span className="font-mono">COMUNDOC_ADMIN_DEVICE_ENFORCEMENT=strict</span>{' '}
+                  en Convex tras vincular tu navegador definitivo.
+                </div>
+              )}
+
               {noticeMessage && (
                 <div className="mb-5 border border-[#0C3168]/25 bg-[#EDF2F8] px-3.5 py-2.5 text-xs text-[#0C3168]">
                   {noticeMessage}
@@ -452,11 +466,24 @@ export function LoginView({
                 Registrar este navegador
               </h1>
               <p className="text-xs leading-relaxed text-[#525E70]">
-                Esta cuenta todavía no tiene un navegador vinculado. Al confirmar,
-                este equipo quedará registrado como único dispositivo
-                administrativo autorizado en{' '}
-                <span className="font-mono">{securityGate?.allowedOrigin}</span>.
+                Este navegador aún no está autorizado para esta cuenta. Al
+                confirmar, quedará registrado dentro de los navegadores
+                administrativos permitidos en{' '}
+                <span className="font-mono">{securityGate?.allowedOrigin}</span>{' '}
+                (límite configurable dentro del panel hasta un máximo de 3).
               </p>
+
+              {typeof securityGate?.activeDeviceCount === 'number' &&
+                typeof securityGate?.maxActiveDevices === 'number' && (
+                  <p className="border border-[#E0DBD0] bg-[#FAF8F4] px-3 py-2 text-xs text-[#17202E] tabular-nums">
+                    Navegadores activos actualmente:{' '}
+                    <span className="font-semibold">
+                      {securityGate.activeDeviceCount} de{' '}
+                      {securityGate.maxActiveDevices}
+                    </span>{' '}
+                    permitidos en esta cuenta.
+                  </p>
+                )}
 
               {pendingDeviceId && (
                 <div className="border border-[#E0DBD0] bg-[#FAF8F4] p-3">
@@ -487,8 +514,9 @@ export function LoginView({
                   className="mt-0.5 h-4 w-4 accent-[#0C3168]"
                 />
                 <span>
-                  Confirmo que estoy en mi computadora y dominio definitivo y deseo
-                  vincular este navegador como único dispositivo autorizado.
+                  Confirmo que estoy en mi equipo y dominio definitivo y deseo
+                  registrar este navegador entre los dispositivos autorizados de
+                  esta cuenta.
                 </span>
               </label>
 
@@ -521,9 +549,9 @@ export function LoginView({
                 Recuperar navegador autorizado
               </h1>
               <p className="border border-[#C9363F]/30 bg-[#FCEEEF] px-3.5 py-2.5 text-xs leading-relaxed text-[#8E1F27]">
-                Ya existe otro navegador vinculado a esta cuenta. Al completar la
-                recuperación, el servidor revocará el navegador anterior y todas
-                sus sesiones activas.
+                {recoverReason === 'limit_reached'
+                  ? `Esta cuenta alcanzó el límite configurado de navegadores activos (${securityGate?.maxActiveDevices ?? 3}). Puedes revocar un navegador desde Seguridad en otro equipo ya autorizado, o usar aquí tu clave de 22 dígitos para revocar los navegadores anteriores y autorizar este.`
+                  : 'Este navegador no puede acceder bajo la configuración actual de dispositivos. Al completar la recuperación con tu clave de 22 dígitos, el servidor revocará los navegadores anteriores y todas sus sesiones activas.'}
               </p>
 
               {error && (

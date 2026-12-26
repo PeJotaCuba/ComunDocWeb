@@ -3,10 +3,12 @@ import {
   CONVEX_DEPLOYMENT_URL,
   LIMITS,
   type AdminSession,
+  type AuthorizedDevicesListResult,
   type CatalogDocument,
   type CategoryItem,
   type ConcreteCredentialType,
   type CredentialType,
+  type DeviceLimitValue,
   type DocumentStatus,
   type DocumentVersion,
   type EditableDocumentMetadata,
@@ -115,6 +117,10 @@ export default function App() {
   // Sesión exclusivamente en memoria (jamás en localStorage / sessionStorage)
   const [session, setSession] = useState<AdminSession | null>(null);
   const [authNotice, setAuthNotice] = useState<string | undefined>(undefined);
+  const [authorizedDevices, setAuthorizedDevices] =
+    useState<AuthorizedDevicesListResult | null>(null);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [devicesError, setDevicesError] = useState<string | undefined>();
 
   // Navegación
   const [activeTab, setActiveTab] = useState<AppTab>('upload');
@@ -198,6 +204,9 @@ export default function App() {
 
   const clearSessionToCover = useCallback((notice?: string) => {
     setSession(null);
+    setAuthorizedDevices(null);
+    setDevicesLoading(false);
+    setDevicesError(undefined);
     setCategories([]);
     setCategoriesLoaded(false);
     setCategoriesError(undefined);
@@ -246,7 +255,11 @@ export default function App() {
       const status = await client.getSessionStatus({
         sessionToken: current.sessionToken,
       });
-      if (status?.valid === false || status?.active === false) {
+      if (
+        status?.authenticated === false ||
+        status?.valid === false ||
+        status?.active === false
+      ) {
         clearSessionToCover('Tu sesión ya no es válida en el servidor.');
         return;
       }
@@ -378,11 +391,30 @@ export default function App() {
     [client, statusFilter, categoryFilter]
   );
 
+  const loadAuthorizedDevices = useCallback(
+    async (sessionToken: string) => {
+      setDevicesLoading(true);
+      setDevicesError(undefined);
+      try {
+        const result = await client.listAuthorizedDevices({ sessionToken });
+        setAuthorizedDevices(result);
+      } catch (err) {
+        setDevicesError(
+          `No se pudo cargar la lista de navegadores: ${extractConvexErrorMessage(err)}`
+        );
+      } finally {
+        setDevicesLoading(false);
+      }
+    },
+    [client]
+  );
+
   useEffect(() => {
     if (!session || session.mustChangePassword) return;
     void loadCategories(session.sessionToken);
     void loadDocuments(session.sessionToken);
-  }, [session, loadCategories, loadDocuments]);
+    void loadAuthorizedDevices(session.sessionToken);
+  }, [session, loadCategories, loadDocuments, loadAuthorizedDevices]);
 
   const handleSignInDevice = async (params: {
     username: string;
@@ -415,7 +447,7 @@ export default function App() {
           typeof nextSession.expiresAt === 'number'
             ? nextSession.expiresAt
             : Date.now() + 8 * 60 * 60 * 1000,
-        passwordChangedAt: nextSession.passwordChangedAt,
+        passwordChangedAt: nextSession.passwordChangedAt ?? undefined,
         deviceId: nextSession.deviceId,
         pinConfigured: Boolean(nextSession.pinConfigured),
         passwordConfigured: Boolean(nextSession.passwordConfigured),
@@ -459,7 +491,7 @@ export default function App() {
           typeof rotated.expiresAt === 'number'
             ? rotated.expiresAt
             : Date.now() + 8 * 60 * 60 * 1000,
-        passwordChangedAt: rotated.passwordChangedAt,
+        passwordChangedAt: rotated.passwordChangedAt ?? undefined,
         deviceId: rotated.deviceId,
         pinConfigured: Boolean(rotated.pinConfigured),
         passwordConfigured: Boolean(rotated.passwordConfigured),
@@ -499,7 +531,7 @@ export default function App() {
           typeof rotated.expiresAt === 'number'
             ? rotated.expiresAt
             : session.expiresAt,
-        passwordChangedAt: rotated.passwordChangedAt ?? session.passwordChangedAt,
+        passwordChangedAt: rotated.passwordChangedAt ?? session.passwordChangedAt ?? undefined,
         deviceId: rotated.deviceId || session.deviceId,
         pinConfigured:
           typeof rotated.pinConfigured === 'boolean'
@@ -514,6 +546,50 @@ export default function App() {
               ? true
               : session.passwordConfigured,
       });
+    } catch (err) {
+      throw new Error(extractConvexErrorMessage(err));
+    }
+  };
+
+  const handleUpdateDeviceLimit = async (params: {
+    maxActiveDevices: DeviceLimitValue;
+    revokeDeviceIds?: string[];
+  }) => {
+    if (!session) return;
+    try {
+      await deviceAuth.authorizedUpdateDeviceLimit({
+        sessionToken: session.sessionToken,
+        maxActiveDevices: params.maxActiveDevices,
+        revokeDeviceIds: params.revokeDeviceIds,
+      });
+      await loadAuthorizedDevices(session.sessionToken);
+    } catch (err) {
+      throw new Error(extractConvexErrorMessage(err));
+    }
+  };
+
+  const handleRevokeDevice = async (targetDeviceId: string) => {
+    if (!session) return;
+    try {
+      await deviceAuth.authorizedRevokeDevice({
+        sessionToken: session.sessionToken,
+        targetDeviceId,
+      });
+      await loadAuthorizedDevices(session.sessionToken);
+    } catch (err) {
+      throw new Error(extractConvexErrorMessage(err));
+    }
+  };
+
+  const handleRenameDevice = async (targetDeviceId: string, label: string) => {
+    if (!session) return;
+    try {
+      await deviceAuth.authorizedRenameDevice({
+        sessionToken: session.sessionToken,
+        targetDeviceId,
+        label,
+      });
+      await loadAuthorizedDevices(session.sessionToken);
     } catch (err) {
       throw new Error(extractConvexErrorMessage(err));
     }
@@ -1159,6 +1235,7 @@ export default function App() {
       <SecurityView
         session={session}
         allowedOrigin={securityGate?.allowedOrigin}
+        enforcementMode={securityGate?.enforcementMode}
         mandatoryPasswordChange
         onUpdateCredential={handleUpdateCredential}
         onSignOut={() => void handleSignOut()}
@@ -1229,6 +1306,8 @@ export default function App() {
           setActiveTab(tab);
           if (tab === 'catalog' && session) {
             void loadDocuments(session.sessionToken);
+          } else if (tab === 'security' && session) {
+            void loadAuthorizedDevices(session.sessionToken);
           }
         }}
         onSignOut={() => void handleSignOut()}
@@ -1351,7 +1430,15 @@ export default function App() {
           <SecurityView
             session={session}
             allowedOrigin={securityGate?.allowedOrigin}
+            enforcementMode={securityGate?.enforcementMode}
             pwaInstall={pwaInstall}
+            devicesData={authorizedDevices}
+            devicesLoading={devicesLoading}
+            devicesError={devicesError}
+            onRefreshDevices={() => void loadAuthorizedDevices(session.sessionToken)}
+            onUpdateDeviceLimit={handleUpdateDeviceLimit}
+            onRevokeDevice={handleRevokeDevice}
+            onRenameDevice={handleRenameDevice}
             onUpdateCredential={handleUpdateCredential}
             onSignOut={() => void handleSignOut()}
           />

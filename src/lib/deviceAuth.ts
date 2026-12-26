@@ -2,6 +2,7 @@ import type {
   AdminSession,
   ConcreteCredentialType,
   CredentialType,
+  DeviceLimitValue,
   ImportDocumentArgs,
   ImportDocumentResult,
   UpsertCategoryArgs,
@@ -27,6 +28,7 @@ import {
 
 export type DeviceAuthErrorCode =
   | 'ENROLLMENT_REQUIRED'
+  | 'DEVICE_LIMIT_REACHED'
   | 'DEVICE_MISMATCH'
   | 'ENDPOINT_MISSING'
   | 'SECURITY_DISABLED'
@@ -49,6 +51,7 @@ export function detectDeviceAuthErrorCode(error: unknown): DeviceAuthErrorCode {
   if (error instanceof DeviceAuthError) return error.code;
   const raw = error instanceof Error ? error.message : String(error ?? '');
   if (raw.includes('ENROLLMENT_REQUIRED')) return 'ENROLLMENT_REQUIRED';
+  if (raw.includes('DEVICE_LIMIT_REACHED')) return 'DEVICE_LIMIT_REACHED';
   if (raw.includes('DEVICE_MISMATCH')) return 'DEVICE_MISMATCH';
   if (
     /could not find public function|function.*not found|does not exist/i.test(raw)
@@ -79,6 +82,7 @@ export interface DeviceAuthService {
     sessionToken: string;
     operation: string;
     args: Record<string, unknown>;
+    origin?: string;
   }): Promise<string>;
   authorizedGenerateSourceUploadUrl(params: {
     sessionToken: string;
@@ -106,14 +110,55 @@ export interface DeviceAuthService {
     newCredential: string;
     newCredentialType: ConcreteCredentialType;
   }): Promise<AdminSession>;
+  authorizedUpdateDeviceLimit(params: {
+    sessionToken: string;
+    maxActiveDevices: DeviceLimitValue;
+    revokeDeviceIds?: string[];
+  }): Promise<{
+    maxActiveDevices: DeviceLimitValue;
+    activeDeviceCount: number;
+    revokedCount: number;
+  }>;
+  authorizedRevokeDevice(params: {
+    sessionToken: string;
+    targetDeviceId: string;
+  }): Promise<{
+    revokedDeviceId: string;
+    activeDeviceCount: number;
+  }>;
+  authorizedRenameDevice(params: {
+    sessionToken: string;
+    targetDeviceId: string;
+    label: string;
+  }): Promise<{
+    targetDeviceId: string;
+    label: string;
+  }>;
 }
 
 export function createDeviceAuthService(params: {
   backend: ComunDocBackendClient;
   store: DeviceIdentityStore;
+  getOrigin?: () => string;
   originOptions?: EvaluateOriginOptions;
 }): DeviceAuthService {
-  const { backend, store, originOptions } = params;
+  const { backend, store, getOrigin, originOptions } = params;
+  let lastVerifiedOrigin = '';
+
+  function resolveOperationOrigin(explicitOrigin?: string): string {
+    const candidate =
+      explicitOrigin?.trim() ||
+      getOrigin?.().trim() ||
+      lastVerifiedOrigin ||
+      (typeof window !== 'undefined' ? window.location.origin : '');
+    if (!candidate) {
+      throw new DeviceAuthError(
+        'ORIGIN_BLOCKED',
+        'No se pudo determinar el origen HTTPS actual del navegador.'
+      );
+    }
+    return candidate;
+  }
 
   async function requireVerifiedGate(currentOrigin: string) {
     const gate = await checkSecurityGate(currentOrigin);
@@ -127,6 +172,9 @@ export function createDeviceAuthService(params: {
         gate.message || SECURITY_PENDING_MESSAGE
       );
     }
+    if (gate.allowedOrigin) {
+      lastVerifiedOrigin = gate.allowedOrigin;
+    }
     return gate;
   }
 
@@ -135,12 +183,16 @@ export function createDeviceAuthService(params: {
   ): Promise<SecurityGateEvaluation> {
     try {
       const status = await backend.getDeviceSecurityStatus();
-      return evaluateDeviceSecurityGate(
+      const evaluation = evaluateDeviceSecurityGate(
         status,
         currentOrigin,
         undefined,
         originOptions
       );
+      if (evaluation.allowed && evaluation.allowedOrigin) {
+        lastVerifiedOrigin = evaluation.allowedOrigin;
+      }
+      return evaluation;
     } catch (err) {
       const code = detectDeviceAuthErrorCode(err);
       const detail =
@@ -165,14 +217,17 @@ export function createDeviceAuthService(params: {
     sessionToken: string;
     operation: string;
     args: Record<string, unknown>;
+    origin?: string;
   }): Promise<string> {
     const { identity } = await store.getOrCreateIdentity();
     const argsHash = await computeOperationArgsHash(args.args);
+    const origin = resolveOperationOrigin(args.origin);
 
     const challenge = await backend.beginOperationChallenge({
       sessionToken: args.sessionToken,
       operation: args.operation,
       argsHash,
+      origin,
     });
 
     if (!challenge?.challengeId || !challenge?.challenge) {
@@ -191,6 +246,9 @@ export function createDeviceAuthService(params: {
       sessionToken: args.sessionToken,
       challengeId: challenge.challengeId,
       signature,
+      operation: args.operation,
+      argsHash,
+      origin,
     });
 
     if (!grantResult?.operationGrant || typeof grantResult.operationGrant !== 'string') {
@@ -215,11 +273,12 @@ export function createDeviceAuthService(params: {
     }) {
       const gate = await requireVerifiedGate(origin);
       const { identity } = await store.getOrCreateIdentity();
+      const verifiedOrigin = gate.allowedOrigin || origin;
 
       const challenge = await backend.beginDeviceChallenge({
         username: username.trim(),
-        publicKeyJwk: identity.publicKeyJwk,
-        origin: gate.allowedOrigin || origin,
+        devicePublicKeyJwk: identity.publicKeyJwk,
+        origin: verifiedOrigin,
         purpose: 'login',
       });
 
@@ -239,8 +298,8 @@ export function createDeviceAuthService(params: {
           username: username.trim(),
           credential,
           credentialType,
-          publicKeyJwk: identity.publicKeyJwk,
-          origin: gate.allowedOrigin || origin,
+          devicePublicKeyJwk: identity.publicKeyJwk,
+          origin: verifiedOrigin,
           challengeId: challenge.challengeId,
           signature,
           confirmEnrollment,
@@ -250,14 +309,21 @@ export function createDeviceAuthService(params: {
         if (code === 'ENROLLMENT_REQUIRED') {
           throw new DeviceAuthError(
             'ENROLLMENT_REQUIRED',
-            'Este navegador aún no está vinculado como dispositivo administrativo único.',
+            'Este navegador aún no está registrado entre los dispositivos autorizados de esta cuenta.',
+            identity.deviceId
+          );
+        }
+        if (code === 'DEVICE_LIMIT_REACHED') {
+          throw new DeviceAuthError(
+            'DEVICE_LIMIT_REACHED',
+            'Esta cuenta alcanzó su límite configurado de navegadores autorizados. Revoca un navegador desde otro equipo o recupera acceso con la clave de 22 dígitos.',
             identity.deviceId
           );
         }
         if (code === 'DEVICE_MISMATCH') {
           throw new DeviceAuthError(
             'DEVICE_MISMATCH',
-            'Existe otro navegador vinculado a esta cuenta. Usa la recuperación con clave de 22 dígitos.',
+            'Este navegador no puede acceder con el límite actual de dispositivos. Revoca otro navegador desde Seguridad o usa la clave de 22 dígitos.',
             identity.deviceId
           );
         }
@@ -273,6 +339,7 @@ export function createDeviceAuthService(params: {
       recoveryKey,
     }) {
       const gate = await requireVerifiedGate(origin);
+      const verifiedOrigin = gate.allowedOrigin || origin;
       const keyError = validateRecoveryKey(recoveryKey);
       if (keyError) {
         throw new Error(keyError);
@@ -281,8 +348,8 @@ export function createDeviceAuthService(params: {
       const { identity } = await store.getOrCreateIdentity();
       const challenge = await backend.beginDeviceChallenge({
         username: username.trim(),
-        publicKeyJwk: identity.publicKeyJwk,
-        origin: gate.allowedOrigin || origin,
+        devicePublicKeyJwk: identity.publicKeyJwk,
+        origin: verifiedOrigin,
         purpose: 'recover',
       });
 
@@ -301,8 +368,8 @@ export function createDeviceAuthService(params: {
         username: username.trim(),
         credential,
         credentialType,
-        publicKeyJwk: identity.publicKeyJwk,
-        origin: gate.allowedOrigin || origin,
+        devicePublicKeyJwk: identity.publicKeyJwk,
+        origin: verifiedOrigin,
         challengeId: challenge.challengeId,
         signature,
         recoveryKey: normalizeRecoveryKey(recoveryKey),
@@ -433,13 +500,12 @@ export function createDeviceAuthService(params: {
       const cleanNewCredential =
         newCredentialType === 'pin' ? newCredential.trim() : newCredential;
 
+      // Regla exacta del backend: argsHash de updateCredential cubre solo { currentCredentialType, newCredentialType }
       const operationGrant = await requestOperationGrant({
         sessionToken,
         operation: 'adminAuth:updateCredential',
         args: {
-          currentCredential,
           currentCredentialType,
-          newCredential: cleanNewCredential,
           newCredentialType,
         },
       });
@@ -451,6 +517,61 @@ export function createDeviceAuthService(params: {
         currentCredentialType,
         newCredential: cleanNewCredential,
         newCredentialType,
+      });
+    },
+
+    async authorizedUpdateDeviceLimit({
+      sessionToken,
+      maxActiveDevices,
+      revokeDeviceIds,
+    }) {
+      const cleanRevokeIds = revokeDeviceIds
+        ? revokeDeviceIds.map((id) => id.trim()).filter(Boolean)
+        : [];
+      const hashableArgs: Record<string, unknown> = {
+        maxActiveDevices,
+        ...(cleanRevokeIds.length > 0 ? { revokeDeviceIds: cleanRevokeIds } : {}),
+      };
+      const operationGrant = await requestOperationGrant({
+        sessionToken,
+        operation: 'adminAuth:updateDeviceLimit',
+        args: hashableArgs,
+      });
+      return backend.updateDeviceLimit({
+        sessionToken,
+        operationGrant,
+        maxActiveDevices,
+        ...(cleanRevokeIds.length > 0 ? { revokeDeviceIds: cleanRevokeIds } : {}),
+      });
+    },
+
+    async authorizedRevokeDevice({ sessionToken, targetDeviceId }) {
+      const cleanTarget = targetDeviceId.trim();
+      const operationGrant = await requestOperationGrant({
+        sessionToken,
+        operation: 'adminAuth:revokeAuthorizedDevice',
+        args: { targetDeviceId: cleanTarget },
+      });
+      return backend.revokeAuthorizedDevice({
+        sessionToken,
+        operationGrant,
+        targetDeviceId: cleanTarget,
+      });
+    },
+
+    async authorizedRenameDevice({ sessionToken, targetDeviceId, label }) {
+      const cleanTarget = targetDeviceId.trim();
+      const cleanLabel = label.replace(/\s+/g, ' ').trim();
+      const operationGrant = await requestOperationGrant({
+        sessionToken,
+        operation: 'adminAuth:renameAuthorizedDevice',
+        args: { targetDeviceId: cleanTarget, label: cleanLabel },
+      });
+      return backend.renameAuthorizedDevice({
+        sessionToken,
+        operationGrant,
+        targetDeviceId: cleanTarget,
+        label: cleanLabel,
       });
     },
   };

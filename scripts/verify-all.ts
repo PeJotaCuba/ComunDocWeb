@@ -62,6 +62,7 @@ import {
   LIMITS,
   type CatalogDocument,
   type CategoryItem,
+  type DeviceLimitValue,
   type DocumentVersion,
   type QueueItem,
 } from '../src/types/comundoc.ts';
@@ -194,7 +195,7 @@ function runOriginPolicyTests() {
   assert.equal(unavailable.allowed, false);
   assert.equal(unavailable.message, SECURITY_PENDING_MESSAGE);
 
-  // Fail-closed: configured o enforcement desactivado
+  // Fail-closed: configured false, origin/recovery missing, o sin allowedOrigin
   assert.equal(
     evaluateDeviceSecurityGate(
       { configured: false, enforcementEnabled: true, allowedOrigin: finalOrigin },
@@ -204,7 +205,26 @@ function runOriginPolicyTests() {
   );
   assert.equal(
     evaluateDeviceSecurityGate(
-      { configured: true, enforcementEnabled: false, allowedOrigin: finalOrigin },
+      {
+        configured: true,
+        enforcementEnabled: true,
+        allowedOriginConfigured: false,
+        recoveryKeyConfigured: true,
+        allowedOrigin: finalOrigin,
+      },
+      finalOrigin
+    ).allowed,
+    false
+  );
+  assert.equal(
+    evaluateDeviceSecurityGate(
+      {
+        configured: true,
+        enforcementEnabled: true,
+        allowedOriginConfigured: true,
+        recoveryKeyConfigured: false,
+        allowedOrigin: finalOrigin,
+      },
       finalOrigin
     ).allowed,
     false
@@ -217,12 +237,23 @@ function runOriginPolicyTests() {
     false
   );
 
-  // Rechaza preview .run.app y localhost incluso si allowedOrigin coincidiera
+  // Rechaza preview .run.app y localhost incluso si allowedOrigin coincidiera o en transición
   assert.equal(
     evaluateDeviceSecurityGate(
       {
         configured: true,
         enforcementEnabled: true,
+        allowedOrigin: 'https://ais-dev-example.us-west2.run.app',
+      },
+      'https://ais-dev-example.us-west2.run.app'
+    ).allowed,
+    false
+  );
+  assert.equal(
+    evaluateDeviceSecurityGate(
+      {
+        configured: true,
+        enforcementEnabled: false,
         allowedOrigin: 'https://ais-dev-example.us-west2.run.app',
       },
       'https://ais-dev-example.us-west2.run.app'
@@ -261,12 +292,34 @@ function runOriginPolicyTests() {
     false
   );
 
-  // Permite exclusivamente coincidencia exacta HTTPS definitiva
+  // Modo transición seguro: permite coincidencia HTTPS exacta pero exige DeviceAuth en cliente
+  const transition = evaluateDeviceSecurityGate(
+    {
+      configured: true,
+      enforcementEnabled: false,
+      allowedOriginConfigured: true,
+      recoveryKeyConfigured: true,
+      allowedOrigin: finalOrigin,
+    },
+    finalOrigin
+  );
+  assert.equal(transition.allowed, true);
+  assert.equal(transition.enforcementMode, 'transition');
+  assert.equal(transition.allowedOrigin, finalOrigin);
+
+  // Modo estricto: permite exclusivamente coincidencia exacta HTTPS definitiva
   const ok = evaluateDeviceSecurityGate(
-    { configured: true, enforcementEnabled: true, allowedOrigin: finalOrigin },
+    {
+      configured: true,
+      enforcementEnabled: true,
+      allowedOriginConfigured: true,
+      recoveryKeyConfigured: true,
+      allowedOrigin: finalOrigin,
+    },
     finalOrigin
   );
   assert.equal(ok.allowed, true);
+  assert.equal(ok.enforcementMode, 'strict');
   assert.equal(ok.allowedOrigin, finalOrigin);
 
   console.log('PASS origin_fail_closed_tests');
@@ -504,8 +557,20 @@ async function runFullDeviceAuthAndEditorialMockTests() {
   const testOrigin = 'https://admin.comundoc.org';
   const serverRecoveryKey = '9876543210987654321098'; // Solo en mock aislado
 
-  let enrolledDeviceId: string | null = null;
-  let enrolledPublicKeyJwk: string | null = null;
+  interface MockDeviceEntry {
+    deviceId: string;
+    publicKeyJwk: string;
+    label: string;
+    allowedOrigin: string;
+    status: 'active' | 'revoked';
+    enrolledAt: number;
+    lastUsedAt: number;
+    revokedAt: number | null;
+    revokedReason: string | null;
+  }
+
+  let maxActiveDevices: DeviceLimitValue = 3;
+  const devicesLog: MockDeviceEntry[] = [];
   let activeSessions = new Map<string, { deviceId: string; expiresAt: number }>();
   let deviceChallenges = new Map<
     string,
@@ -513,11 +578,11 @@ async function runFullDeviceAuthAndEditorialMockTests() {
   >();
   let opChallenges = new Map<
     string,
-    { challenge: string; sessionToken: string; operation: string; argsHash: string; used: boolean }
+    { challenge: string; sessionToken: string; origin: string; used: boolean }
   >();
   let unusedGrants = new Map<
     string,
-    { sessionToken: string; operation: string; argsHash: string }
+    { sessionToken: string; operation: string; argsHash: string; origin: string }
   >();
   let usedGrantsLog: string[] = [];
   let pinConfigured = false;
@@ -553,6 +618,14 @@ async function runFullDeviceAuthAndEditorialMockTests() {
   const capturedOperations: Array<{ operation: string; grant: string }> = [];
   let failCategorySlugOnce: string | null = 'discursos';
 
+  function getActiveDevice(deviceId: string): MockDeviceEntry | undefined {
+    return devicesLog.find((d) => d.status === 'active' && d.deviceId === deviceId);
+  }
+
+  function getActiveDevices(): MockDeviceEntry[] {
+    return devicesLog.filter((d) => d.status === 'active');
+  }
+
   async function verifyAndConsumeGrant(
     sessionToken: string,
     operation: string,
@@ -561,16 +634,19 @@ async function runFullDeviceAuthAndEditorialMockTests() {
   ) {
     const sess = activeSessions.get(sessionToken);
     assert.ok(sess, `Sesión revocada o inválida para ${operation}`);
-    assert.equal(sess.deviceId, enrolledDeviceId);
+    const dev = getActiveDevice(sess.deviceId);
+    assert.ok(dev, `Navegador revocado para ${operation}`);
     const meta = unusedGrants.get(grant);
     assert.ok(meta, `operationGrant inexistente o ya reutilizado para ${operation}`);
     assert.equal(meta.sessionToken, sessionToken);
     assert.equal(meta.operation, operation);
+    assert.equal(meta.origin, testOrigin);
     const expectedHash = await computeOperationArgsHash(argsWithoutTokens);
     assert.equal(meta.argsHash, expectedHash, `argsHash no coincide para ${operation}`);
     unusedGrants.delete(grant);
     usedGrantsLog.push(grant);
     capturedOperations.push({ operation, grant });
+    return { sess, dev };
   }
 
   function issueSession(deviceId: string) {
@@ -595,15 +671,23 @@ async function runFullDeviceAuthAndEditorialMockTests() {
       return ALLOWED_CATEGORY_SLUGS.map((slug) => ({ slug, name: slug }));
     },
     async getDeviceSecurityStatus() {
+      const activeCount = getActiveDevices().length;
       return {
         configured: true,
         enforcementEnabled: true,
+        allowedOriginConfigured: true,
+        recoveryKeyConfigured: true,
         allowedOrigin: testOrigin,
+        deviceEnrolled: activeCount > 0,
+        activeDeviceCount: activeCount,
+        maxActiveDevices,
+        mustChangePassword: false,
       };
     },
-    async beginDeviceChallenge({ publicKeyJwk, origin, purpose }) {
+    async beginDeviceChallenge({ devicePublicKeyJwk, origin, purpose }) {
       assert.equal(origin, testOrigin);
-      const parsedJwk = JSON.parse(publicKeyJwk) as JsonWebKey;
+      assert.ok(devicePublicKeyJwk, 'Falta devicePublicKeyJwk');
+      const parsedJwk = JSON.parse(devicePublicKeyJwk) as JsonWebKey;
       const pub = await crypto.subtle.importKey(
         'jwk',
         parsedJwk,
@@ -617,7 +701,7 @@ async function runFullDeviceAuthAndEditorialMockTests() {
       deviceChallenges.set(challengeId, {
         challenge,
         deviceId,
-        publicKeyJwk,
+        publicKeyJwk: devicePublicKeyJwk,
         used: false,
       });
       return {
@@ -628,8 +712,10 @@ async function runFullDeviceAuthAndEditorialMockTests() {
       };
     },
     async signInDevice(args) {
+      assert.equal(args.origin, testOrigin);
       const ch = deviceChallenges.get(args.challengeId);
       assert.ok(ch && !ch.used, 'Desafío inválido o reutilizado');
+      assert.equal(args.devicePublicKeyJwk, ch.publicKeyJwk);
       ch.used = true;
       assert.equal(
         await verifyChallengeSignature(ch.publicKeyJwk, ch.challenge, args.signature),
@@ -641,21 +727,38 @@ async function runFullDeviceAuthAndEditorialMockTests() {
         (args.credentialType === 'auto' && currentPin && args.credential === currentPin);
       assert.ok(okCred, 'Credencial inválida');
 
-      if (!enrolledDeviceId) {
+      const existing = getActiveDevice(ch.deviceId);
+      if (existing) {
+        existing.lastUsedAt = Date.now();
+      } else {
+        const active = getActiveDevices();
+        if (active.length >= maxActiveDevices) {
+          throw new Error('DEVICE_LIMIT_REACHED');
+        }
         if (!args.confirmEnrollment) {
           throw new Error('ENROLLMENT_REQUIRED');
         }
-        enrolledDeviceId = ch.deviceId;
-        enrolledPublicKeyJwk = ch.publicKeyJwk;
-      } else if (enrolledDeviceId !== ch.deviceId) {
-        throw new Error('DEVICE_MISMATCH');
+        const now = Date.now();
+        devicesLog.push({
+          deviceId: ch.deviceId,
+          publicKeyJwk: ch.publicKeyJwk,
+          label: `Navegador ${devicesLog.length + 1}`,
+          allowedOrigin: testOrigin,
+          status: 'active',
+          enrolledAt: now,
+          lastUsedAt: now,
+          revokedAt: null,
+          revokedReason: null,
+        });
       }
 
       return issueSession(ch.deviceId);
     },
     async recoverDevice(args) {
+      assert.equal(args.origin, testOrigin);
       const ch = deviceChallenges.get(args.challengeId);
       assert.ok(ch && !ch.used);
+      assert.equal(args.devicePublicKeyJwk, ch.publicKeyJwk);
       ch.used = true;
       assert.equal(
         await verifyChallengeSignature(ch.publicKeyJwk, ch.challenge, args.signature),
@@ -664,22 +767,38 @@ async function runFullDeviceAuthAndEditorialMockTests() {
       if (args.recoveryKey !== serverRecoveryKey) {
         throw new Error('Clave de recuperación incorrecta.');
       }
-      // Revoca navegador anterior y todas sus sesiones
+      const now = Date.now();
+      for (const dev of devicesLog) {
+        if (dev.status === 'active') {
+          dev.status = 'revoked';
+          dev.revokedAt = now;
+          dev.revokedReason = 'device_recovery';
+        }
+      }
       activeSessions.clear();
-      enrolledDeviceId = ch.deviceId;
-      enrolledPublicKeyJwk = ch.publicKeyJwk;
+      devicesLog.push({
+        deviceId: ch.deviceId,
+        publicKeyJwk: ch.publicKeyJwk,
+        label: 'Navegador recuperado',
+        allowedOrigin: testOrigin,
+        status: 'active',
+        enrolledAt: now,
+        lastUsedAt: now,
+        revokedAt: null,
+        revokedReason: null,
+      });
       return issueSession(ch.deviceId);
     },
-    async beginOperationChallenge({ sessionToken, operation, argsHash }) {
+    async beginOperationChallenge({ sessionToken, origin }) {
+      assert.equal(origin, testOrigin);
       const sess = activeSessions.get(sessionToken);
-      assert.ok(sess && sess.deviceId === enrolledDeviceId);
+      assert.ok(sess && getActiveDevice(sess.deviceId), 'Sesión o dispositivo revocado');
       const challengeId = `och-${opChallenges.size + 1}`;
-      const challenge = `op:${operation}:${argsHash}:${challengeId}`;
+      const challenge = `op:${origin}:${challengeId}:áéíóú`;
       opChallenges.set(challengeId, {
         challenge,
         sessionToken,
-        operation,
-        argsHash,
+        origin,
         used: false,
       });
       return {
@@ -688,32 +807,42 @@ async function runFullDeviceAuthAndEditorialMockTests() {
         expiresAt: Date.now() + 60_000,
       };
     },
-    async authorizeOperation({ sessionToken, challengeId, signature }) {
+    async authorizeOperation({
+      sessionToken,
+      challengeId,
+      signature,
+      operation,
+      argsHash,
+      origin,
+    }) {
       const ch = opChallenges.get(challengeId);
       assert.ok(ch && !ch.used && ch.sessionToken === sessionToken);
+      assert.equal(ch.origin, origin);
+      assert.match(argsHash, /^[0-9a-f]{64}$/);
       ch.used = true;
-      assert.ok(enrolledPublicKeyJwk);
+      const sess = activeSessions.get(sessionToken);
+      const dev = sess ? getActiveDevice(sess.deviceId) : undefined;
+      assert.ok(dev, 'Navegador revocado al autorizar operación');
       assert.equal(
-        await verifyChallengeSignature(enrolledPublicKeyJwk, ch.challenge, signature),
+        await verifyChallengeSignature(dev.publicKeyJwk, ch.challenge, signature),
         true
       );
       const operationGrant = `grant-${usedGrantsLog.length + unusedGrants.size + 1}`;
       unusedGrants.set(operationGrant, {
         sessionToken,
-        operation: ch.operation,
-        argsHash: ch.argsHash,
+        operation,
+        argsHash,
+        origin,
       });
       return { operationGrant };
     },
     async updateCredential(args) {
-      await verifyAndConsumeGrant(
+      const { sess } = await verifyAndConsumeGrant(
         args.sessionToken,
         'adminAuth:updateCredential',
         args.operationGrant,
         {
-          currentCredential: args.currentCredential,
           currentCredentialType: args.currentCredentialType,
-          newCredential: args.newCredential,
           newCredentialType: args.newCredentialType,
         }
       );
@@ -724,12 +853,122 @@ async function runFullDeviceAuthAndEditorialMockTests() {
         currentPassword = args.newCredential;
         passwordConfigured = true;
       }
-      activeSessions.delete(args.sessionToken);
-      return issueSession(enrolledDeviceId!);
+      activeSessions.clear();
+      return issueSession(sess.deviceId);
+    },
+    async listAuthorizedDevices({ sessionToken }) {
+      const sess = activeSessions.get(sessionToken);
+      const dev = sess ? getActiveDevice(sess.deviceId) : undefined;
+      assert.ok(sess && dev, 'Sesión inválida en listAuthorizedDevices');
+      const active = getActiveDevices();
+      return {
+        maxActiveDevices,
+        maxAllowedLimit: 3,
+        activeDeviceCount: active.length,
+        currentDeviceId: sess.deviceId,
+        devices: devicesLog.map((d) => ({
+          deviceId: d.deviceId,
+          label: d.label,
+          allowedOrigin: d.allowedOrigin,
+          status: d.status,
+          enrolledAt: d.enrolledAt,
+          lastUsedAt: d.lastUsedAt,
+          revokedAt: d.revokedAt,
+          revokedReason: d.revokedReason,
+          isCurrent: d.deviceId === sess.deviceId,
+        })),
+      };
+    },
+    async updateDeviceLimit(args) {
+      const cleanRevoke = (args.revokeDeviceIds ?? []).map((id) => id.trim()).filter(Boolean);
+      const hashable: Record<string, unknown> = {
+        maxActiveDevices: args.maxActiveDevices,
+        ...(cleanRevoke.length > 0 ? { revokeDeviceIds: cleanRevoke } : {}),
+      };
+      const { sess } = await verifyAndConsumeGrant(
+        args.sessionToken,
+        'adminAuth:updateDeviceLimit',
+        args.operationGrant,
+        hashable
+      );
+      if (![1, 2, 3].includes(args.maxActiveDevices)) {
+        throw new Error('INVALID_DEVICE_LIMIT');
+      }
+      const revokeSet = new Set(cleanRevoke);
+      if (revokeSet.has(sess.deviceId)) {
+        throw new Error('CANNOT_REVOKE_CURRENT_DEVICE');
+      }
+      const remaining = getActiveDevices().filter((d) => !revokeSet.has(d.deviceId));
+      if (remaining.length > args.maxActiveDevices) {
+        throw new Error('DEVICE_LIMIT_EXCEEDED');
+      }
+      const now = Date.now();
+      let revokedCount = 0;
+      for (const dev of devicesLog) {
+        if (dev.status === 'active' && revokeSet.has(dev.deviceId)) {
+          dev.status = 'revoked';
+          dev.revokedAt = now;
+          dev.revokedReason = 'admin_limit_selection';
+          revokedCount += 1;
+        }
+      }
+      for (const [tok, s] of activeSessions.entries()) {
+        if (revokeSet.has(s.deviceId)) {
+          activeSessions.delete(tok);
+        }
+      }
+      maxActiveDevices = args.maxActiveDevices;
+      return {
+        maxActiveDevices,
+        activeDeviceCount: remaining.length,
+        revokedCount,
+      };
+    },
+    async revokeAuthorizedDevice(args) {
+      const { sess } = await verifyAndConsumeGrant(
+        args.sessionToken,
+        'adminAuth:revokeAuthorizedDevice',
+        args.operationGrant,
+        { targetDeviceId: args.targetDeviceId }
+      );
+      if (args.targetDeviceId === sess.deviceId) {
+        throw new Error('CANNOT_REVOKE_CURRENT_DEVICE');
+      }
+      const target = getActiveDevice(args.targetDeviceId);
+      assert.ok(target, 'DEVICE_NOT_FOUND');
+      target.status = 'revoked';
+      target.revokedAt = Date.now();
+      target.revokedReason = 'admin_revoked';
+      for (const [tok, s] of activeSessions.entries()) {
+        if (s.deviceId === args.targetDeviceId) {
+          activeSessions.delete(tok);
+        }
+      }
+      return {
+        revokedDeviceId: args.targetDeviceId,
+        activeDeviceCount: getActiveDevices().length,
+      };
+    },
+    async renameAuthorizedDevice(args) {
+      await verifyAndConsumeGrant(
+        args.sessionToken,
+        'adminAuth:renameAuthorizedDevice',
+        args.operationGrant,
+        { targetDeviceId: args.targetDeviceId, label: args.label }
+      );
+      const target = getActiveDevice(args.targetDeviceId);
+      assert.ok(target, 'DEVICE_NOT_FOUND');
+      target.label = args.label;
+      return { targetDeviceId: args.targetDeviceId, label: args.label };
     },
     async getSessionStatus({ sessionToken }) {
       const sess = activeSessions.get(sessionToken);
-      return { valid: Boolean(sess), expiresAt: sess?.expiresAt };
+      const activeDev = sess ? getActiveDevice(sess.deviceId) : undefined;
+      return {
+        authenticated: Boolean(sess && activeDev),
+        valid: Boolean(sess && activeDev),
+        expiresAt: sess?.expiresAt,
+      };
     },
     async signOut({ sessionToken }) {
       activeSessions.delete(sessionToken);
@@ -878,7 +1117,7 @@ async function runFullDeviceAuthAndEditorialMockTests() {
     (err) => err instanceof DeviceAuthError && err.code === 'ENROLLMENT_REQUIRED'
   );
 
-  // 2. Confirmar enrolamiento (nuevo desafío fresco)
+  // 2. Confirmar enrolamiento navegador 1
   const sess1 = await deviceAuth1.signInWithDevice({
     username: 'admin-sim',
     credential: currentPassword,
@@ -888,7 +1127,7 @@ async function runFullDeviceAuthAndEditorialMockTests() {
   });
   assert.equal(sess1.pinConfigured, false);
 
-  // 3. Navegador 2 intenta entrar -> DEVICE_MISMATCH
+  // 3. Navegadores 2 y 3 pueden enrolarse hasta el tope máximo de 3
   const store2 = createMemoryDeviceStore();
   const deviceAuth2 = createDeviceAuthService({ backend: mockBackend, store: store2 });
   await assert.rejects(
@@ -898,12 +1137,124 @@ async function runFullDeviceAuthAndEditorialMockTests() {
         credential: currentPassword,
         credentialType: 'password',
         origin: testOrigin,
+        confirmEnrollment: false,
+      }),
+    (err) => err instanceof DeviceAuthError && err.code === 'ENROLLMENT_REQUIRED'
+  );
+  const sess2Initial = await deviceAuth2.signInWithDevice({
+    username: 'admin-sim',
+    credential: currentPassword,
+    credentialType: 'password',
+    origin: testOrigin,
+    confirmEnrollment: true,
+  });
+
+  const store3 = createMemoryDeviceStore();
+  const deviceAuth3 = createDeviceAuthService({ backend: mockBackend, store: store3 });
+  const sess3 = await deviceAuth3.signInWithDevice({
+    username: 'admin-sim',
+    credential: currentPassword,
+    credentialType: 'password',
+    origin: testOrigin,
+    confirmEnrollment: true,
+  });
+
+  // 4. Navegador 4 supera límite 3 -> DEVICE_LIMIT_REACHED
+  const store4 = createMemoryDeviceStore();
+  const deviceAuth4 = createDeviceAuthService({ backend: mockBackend, store: store4 });
+  await assert.rejects(
+    () =>
+      deviceAuth4.signInWithDevice({
+        username: 'admin-sim',
+        credential: currentPassword,
+        credentialType: 'password',
+        origin: testOrigin,
         confirmEnrollment: true,
       }),
-    (err) => err instanceof DeviceAuthError && err.code === 'DEVICE_MISMATCH'
+    (err) => err instanceof DeviceAuthError && err.code === 'DEVICE_LIMIT_REACHED'
   );
 
-  // 4. Recuperación fallida con clave incorrecta
+  // 5. Desde Navegador 1: listar 3 dispositivos, renombrar Navegador 2, revocar Navegador 2
+  const listed3 = await mockBackend.listAuthorizedDevices({ sessionToken: sess1.sessionToken });
+  assert.equal(listed3.maxActiveDevices, 3);
+  assert.equal(listed3.activeDeviceCount, 3);
+
+  const renamed = await deviceAuth1.authorizedRenameDevice({
+    sessionToken: sess1.sessionToken,
+    targetDeviceId: sess2Initial.deviceId,
+    label: 'Portátil Oficina',
+  });
+  assert.equal(renamed.label, 'Portátil Oficina');
+
+  await assert.rejects(() =>
+    deviceAuth1.authorizedRevokeDevice({
+      sessionToken: sess1.sessionToken,
+      targetDeviceId: sess1.deviceId,
+    })
+  );
+
+  const revokedRes = await deviceAuth1.authorizedRevokeDevice({
+    sessionToken: sess1.sessionToken,
+    targetDeviceId: sess2Initial.deviceId,
+  });
+  assert.equal(revokedRes.activeDeviceCount, 2);
+  const sess2StatusAfterRevoke = await mockBackend.getSessionStatus({
+    sessionToken: sess2Initial.sessionToken,
+  });
+  assert.equal(sess2StatusAfterRevoke.valid, false);
+
+  // 6. Bajar límite a 1 sin elegir dispositivo a revocar falla; seleccionando Navegador 3 triunfa y conserva Navegador 1
+  await assert.rejects(
+    () =>
+      deviceAuth1.authorizedUpdateDeviceLimit({
+        sessionToken: sess1.sessionToken,
+        maxActiveDevices: 1,
+      }),
+    /DEVICE_LIMIT_EXCEEDED/
+  );
+  const limitDown = await deviceAuth1.authorizedUpdateDeviceLimit({
+    sessionToken: sess1.sessionToken,
+    maxActiveDevices: 1,
+    revokeDeviceIds: [sess3.deviceId],
+  });
+  assert.equal(limitDown.maxActiveDevices, 1);
+  assert.equal(limitDown.activeDeviceCount, 1);
+  assert.equal(limitDown.revokedCount, 1);
+  assert.equal(
+    (await mockBackend.getSessionStatus({ sessionToken: sess3.sessionToken })).valid,
+    false
+  );
+  assert.equal(
+    (await mockBackend.getSessionStatus({ sessionToken: sess1.sessionToken })).valid,
+    true
+  );
+
+  // Con límite 1, un nuevo navegador recibe DEVICE_LIMIT_REACHED; al subir límite a 2 vuelve a admitir un segundo navegador
+  await assert.rejects(
+    () =>
+      deviceAuth4.signInWithDevice({
+        username: 'admin-sim',
+        credential: currentPassword,
+        credentialType: 'password',
+        origin: testOrigin,
+        confirmEnrollment: true,
+      }),
+    (err) => err instanceof DeviceAuthError && err.code === 'DEVICE_LIMIT_REACHED'
+  );
+  await deviceAuth1.authorizedUpdateDeviceLimit({
+    sessionToken: sess1.sessionToken,
+    maxActiveDevices: 2,
+  });
+  const sess4 = await deviceAuth4.signInWithDevice({
+    username: 'admin-sim',
+    credential: currentPassword,
+    credentialType: 'password',
+    origin: testOrigin,
+    confirmEnrollment: true,
+  });
+  assert.ok(sess4.sessionToken);
+
+  // 7. Recuperación fallida con clave incorrecta y exitosa con clave de 22 dígitos
   await assert.rejects(() =>
     deviceAuth2.recoverWithDevice({
       username: 'admin-sim',
@@ -914,7 +1265,6 @@ async function runFullDeviceAuthAndEditorialMockTests() {
     })
   );
 
-  // 5. Recuperación exitosa con clave de 22 dígitos: revoca navegador 1 y sesiones previas
   const sess2 = await deviceAuth2.recoverWithDevice({
     username: 'admin-sim',
     credential: currentPassword,

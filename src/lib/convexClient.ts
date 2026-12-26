@@ -3,10 +3,12 @@ import { makeFunctionReference } from 'convex/server';
 import {
   CONVEX_DEPLOYMENT_URL,
   type AdminSession,
+  type AuthorizedDevicesListResult,
   type CatalogDocument,
   type CategoryItem,
   type CredentialType,
   type DeviceChallengeResult,
+  type DeviceLimitValue,
   type DeviceRecoverArgs,
   type DeviceSecurityStatus,
   type DeviceSignInArgs,
@@ -32,7 +34,7 @@ export interface ComunDocBackendClient {
   getDeviceSecurityStatus(): Promise<DeviceSecurityStatus>;
   beginDeviceChallenge(args: {
     username: string;
-    publicKeyJwk: string;
+    devicePublicKeyJwk: string;
     origin: string;
     purpose: 'login' | 'recover';
   }): Promise<DeviceChallengeResult>;
@@ -42,13 +44,47 @@ export interface ComunDocBackendClient {
     sessionToken: string;
     operation: string;
     argsHash: string;
+    origin: string;
   }): Promise<OperationChallengeResult>;
   authorizeOperation(args: {
     sessionToken: string;
     challengeId: string;
     signature: string;
+    operation: string;
+    argsHash: string;
+    origin: string;
   }): Promise<OperationGrantResult>;
   updateCredential(args: UpdateCredentialArgs): Promise<AdminSession>;
+  listAuthorizedDevices(args: {
+    sessionToken: string;
+  }): Promise<AuthorizedDevicesListResult>;
+  updateDeviceLimit(args: {
+    sessionToken: string;
+    operationGrant: string;
+    maxActiveDevices: DeviceLimitValue;
+    revokeDeviceIds?: string[];
+  }): Promise<{
+    maxActiveDevices: DeviceLimitValue;
+    activeDeviceCount: number;
+    revokedCount: number;
+  }>;
+  revokeAuthorizedDevice(args: {
+    sessionToken: string;
+    operationGrant: string;
+    targetDeviceId: string;
+  }): Promise<{
+    revokedDeviceId: string;
+    activeDeviceCount: number;
+  }>;
+  renameAuthorizedDevice(args: {
+    sessionToken: string;
+    operationGrant: string;
+    targetDeviceId: string;
+    label: string;
+  }): Promise<{
+    targetDeviceId: string;
+    label: string;
+  }>;
   getSessionStatus(args: { sessionToken: string }): Promise<SessionStatusResult>;
   signOut(args: { sessionToken: string }): Promise<void>;
 
@@ -119,7 +155,7 @@ const beginDeviceChallengeRef = makeFunctionReference<
   'action',
   {
     username: string;
-    publicKeyJwk: string;
+    devicePublicKeyJwk: string;
     origin: string;
     purpose: 'login' | 'recover';
   },
@@ -140,13 +176,20 @@ const recoverDeviceRef = makeFunctionReference<
 
 const beginOperationChallengeRef = makeFunctionReference<
   'action',
-  { sessionToken: string; operation: string; argsHash: string },
+  { sessionToken: string; operation: string; argsHash: string; origin: string },
   OperationChallengeResult
 >('adminAuth:beginOperationChallenge');
 
 const authorizeOperationRef = makeFunctionReference<
   'action',
-  { sessionToken: string; challengeId: string; signature: string },
+  {
+    sessionToken: string;
+    challengeId: string;
+    signature: string;
+    operation: string;
+    argsHash: string;
+    origin: string;
+  },
   OperationGrantResult
 >('adminAuth:authorizeOperation');
 
@@ -167,6 +210,54 @@ const signOutRef = makeFunctionReference<
   { sessionToken: string },
   unknown
 >('adminAuth:signOut');
+
+const listAuthorizedDevicesRef = makeFunctionReference<
+  'action',
+  { sessionToken: string },
+  AuthorizedDevicesListResult
+>('adminAuth:listAuthorizedDevices');
+
+const updateDeviceLimitRef = makeFunctionReference<
+  'action',
+  {
+    sessionToken: string;
+    operationGrant: string;
+    maxActiveDevices: number;
+    revokeDeviceIds?: string[];
+  },
+  {
+    maxActiveDevices: DeviceLimitValue;
+    activeDeviceCount: number;
+    revokedCount: number;
+  }
+>('adminAuth:updateDeviceLimit');
+
+const revokeAuthorizedDeviceRef = makeFunctionReference<
+  'action',
+  {
+    sessionToken: string;
+    operationGrant: string;
+    targetDeviceId: string;
+  },
+  {
+    revokedDeviceId: string;
+    activeDeviceCount: number;
+  }
+>('adminAuth:revokeAuthorizedDevice');
+
+const renameAuthorizedDeviceRef = makeFunctionReference<
+  'action',
+  {
+    sessionToken: string;
+    operationGrant: string;
+    targetDeviceId: string;
+    label: string;
+  },
+  {
+    targetDeviceId: string;
+    label: string;
+  }
+>('adminAuth:renameAuthorizedDevice');
 
 const listCategoriesRef = makeFunctionReference<
   'query',
@@ -372,6 +463,46 @@ export function createConvexComunDocClient(
         updateCredentialRef,
         args as UpdateCredentialArgs & Record<string, unknown>
       );
+    },
+
+    async listAuthorizedDevices(args) {
+      return client.action(listAuthorizedDevicesRef, {
+        sessionToken: args.sessionToken,
+      });
+    },
+
+    async updateDeviceLimit(args) {
+      const actionArgs: {
+        sessionToken: string;
+        operationGrant: string;
+        maxActiveDevices: number;
+        revokeDeviceIds?: string[];
+      } = {
+        sessionToken: args.sessionToken,
+        operationGrant: args.operationGrant,
+        maxActiveDevices: args.maxActiveDevices,
+      };
+      if (args.revokeDeviceIds && args.revokeDeviceIds.length > 0) {
+        actionArgs.revokeDeviceIds = args.revokeDeviceIds;
+      }
+      return client.action(updateDeviceLimitRef, actionArgs);
+    },
+
+    async revokeAuthorizedDevice(args) {
+      return client.action(revokeAuthorizedDeviceRef, {
+        sessionToken: args.sessionToken,
+        operationGrant: args.operationGrant,
+        targetDeviceId: args.targetDeviceId,
+      });
+    },
+
+    async renameAuthorizedDevice(args) {
+      return client.action(renameAuthorizedDeviceRef, {
+        sessionToken: args.sessionToken,
+        operationGrant: args.operationGrant,
+        targetDeviceId: args.targetDeviceId,
+        label: args.label,
+      });
     },
 
     async getSessionStatus(args) {

@@ -1,101 +1,104 @@
 # ComunDoc Admin
 
-Panel administrativo web e instalable (PWA) para cargar, validar, guardar como borrador e inicializar o publicar documentos en el backend Convex compartido con **ComunDoc Android** (`https://famous-emu-297.convex.cloud`).
+Panel administrativo web e instalable (PWA) y fuente oficial de despliegue del backend Convex compartido con **ComunDoc Android** (`https://famous-emu-297.convex.cloud`).
 
-> **Importante:** Este repositorio contiene únicamente el cliente web. No incluye claves de despliegue, secretos ni la clave de recuperación de 22 dígitos.
+> **Importante:** Este repositorio integra tanto el cliente web (`src/`) como el backend Convex (`convex/`). No modifica el proyecto Android, no incluye credenciales ni claves de despliegue y nunca debe publicar datos reales ni de prueba desde pruebas automatizadas.
 
 ---
 
 ## Características principales
 
-- **Portada discreta en modo claro:** muestra únicamente el icono oficial y el nombre *ComunDoc Admin*. Mantener pulsado el logo durante 5 segundos (mouse, táctil o teclado con `Enter`/`Espacio`) revela la vista de acceso.
-- **Autenticación criptográfica de único navegador (`DeviceAuth`):**
-  - Par ECDSA P-256 generado vía WebCrypto con clave privada **no exportable** y clave pública exportable persistida en `IndexedDB`.
-  - Modo **fail-closed**: si el backend no expone `DeviceAuth`, si `configured`/`enforcementEnabled` no están activos, o si el navegador se abre desde un preview efímero (`.run.app`, `localhost`) u otro origen distinto al `allowedOrigin` configurado en Convex, el acceso permanece bloqueado.
+- **Portada discreta en modo claro:** muestra únicamente el icono oficial y el nombre *ComunDoc Admin*. Mantener pulsado el logo durante 5 segundos (mouse, táctil o teclado con `Enter`/`Espacio`, con barra de progreso y contador de segundos) revela la vista de acceso.
+- **Autenticación criptográfica por navegador autorizado (`DeviceAuth`, hasta 3 navegadores):**
+  - Par ECDSA P-256 generado vía WebCrypto con clave privada **no exportable** y clave pública (`devicePublicKeyJwk`) persistida en `IndexedDB`.
+  - Desde **Seguridad**, el administrador elige el límite activo (`1`, `2` o máximo `3` navegadores), renombra navegadores y revoca o conserva dispositivos concretos con firma criptográfica (`operationGrant`).
+  - Validación fail-closed de origen HTTPS definitivo (`COMUNDOC_ADMIN_ALLOWED_ORIGIN`), clave de recuperación de 22 dígitos (`COMUNDOC_ADMIN_DEVICE_RECOVERY_KEY`) y rechazo estricto de `.run.app`, `localhost` y HTTP.
   - Token de sesión y credenciales existen **exclusivamente en memoria** (`RAM`). Nunca se guardan en `localStorage`, `sessionStorage` ni caché del Service Worker.
-  - Todas las escrituras editoriales (`upsertCategory`, `generateSourceUploadUrl`, `importDocumentWithSections`, `publishVersion`, `adminHomeHighlights:*`) y cambios de PIN/contraseña exigen un `operationGrant` firmado de un solo uso vinculado al `argsHash` canónico.
+  - Las **23 mutaciones privilegiadas** (`19` de `adminCatalog:*` incluyendo `authorPortraits` + `4` de `adminHomeHighlights:*`) y los cambios de PIN/contraseña/dispositivos exigen `operationGrant` firmado de un solo uso vinculado al `argsHash` canónico.
+- **Paridad de retratos canónicos para Android (`authorPortraits`):**
+  - Soporta `fidel-castro-ruz`, `raul-castro-ruz` y `miguel-diaz-canel-bermudez` (JPEG/PNG/WebP hasta 5 MB, preferencia a Convex Storage y retiro seguro), proyectando `authorImageUrl` y propagando cambios de `revision`/`updatedAt` a la sincronización incremental.
 - **Carga y validación documental determinista:**
   - Tope de **20 MB** por TXT UTF-8 y **10 archivos** por lote.
-  - Soporte para cabecera `COMUNDOC/1` + `---CONTENIDO---`, manifiesto `.json` opcional, marcadores `[Página N]`, tope de **250 secciones** y división segura por párrafos (`<= 60 KB`).
-  - Bloqueo estricto de duplicados por huella SHA-256 y confirmación explícita antes de guardar borradores o publicar.
+  - Cabecera `COMUNDOC/1` + `---CONTENIDO---`, manifiesto `.json` opcional, marcadores `[Página N]`, tope de **250 secciones** y división segura por párrafos (`<= 60 KB`).
+  - Detección de duplicados por huella SHA-256 y confirmación explícita antes de guardar borradores o publicar.
 - **Inicialización explícita de categorías faltantes:**
-  - Verifica contra las 6 categorías oficiales (`partido`, `congresos_y_plenos`, `discursos`, `legislacion`, `transformaciones_economicas_sociales`, `materiales_de_estudio`).
-  - Muestra vista previa exacta de las faltantes, solicita confirmación, las crea una por una mediante `adminCatalog:upsertCategory` firmado y jamás sobrescribe categorías existentes.
+  - Consulta `adminCatalog:listCategories`, muestra vista previa de las faltantes (`partido`, `congresos_y_plenos`, `discursos`, `legislacion`, `transformaciones_economicas_sociales`, `materiales_de_estudio`), exige confirmación y jamás sobrescribe existentes.
 - **PWA segura:**
   - Precachea únicamente el shell estático mínimo y los iconos locales (`sw.js` versionado por build).
   - Nunca cachea peticiones ni respuestas de Convex, documentos, archivos TXT, borradores, credenciales ni tokens.
-  - Sin *background sync* ni colas offline: si se pierde conexión en sesión, sale inmediatamente a la portada y limpia la memoria; intentar autenticarse offline muestra aviso de conexión y bloquea el acceso.
 
 ---
 
 ## Variables de entorno
 
-Copia `.env.example` a `.env.local` si deseas personalizar la URL pública en desarrollo:
+Copia `.env.example` a `.env.local` para desarrollo local (solo URL pública):
 
 ```env
 VITE_CONVEX_URL="https://famous-emu-297.convex.cloud"
 ```
 
-Nunca agregues secretos, `CONVEX_DEPLOY_KEY` ni claves de recuperación en `.env*`, variables `VITE_*` ni en la configuración pública de Vercel.
+- Nunca agregues `CONVEX_DEPLOY_KEY`, contraseñas ni claves de recuperación en `.env.example`, `.env.local`, archivos versionados, logs ni variables `VITE_*`.
+- Configura `CONVEX_DEPLOY_KEY` (`prod:famous-emu-297|...`) **únicamente** en los **Secrets** privados del entorno donde ejecutes `npm run deploy:convex`.
 
 ---
 
-## Configuración obligatoria del backend Convex (proyecto original)
+## Configuración obligatoria en Secrets de Convex (`famous-emu-297`)
 
-Antes de habilitar el acceso desde la web en producción, despliega las funciones definidas en [`docs/DEVICE_AUTH_CONTRACT.md`](docs/DEVICE_AUTH_CONTRACT.md) en el proyecto Convex original (`famous-emu-297`) y configura estos **Secrets** directamente en el panel de Convex:
+Configura directamente en el panel **Settings → Environment Variables / Secrets** del proyecto Convex `famous-emu-297`:
 
-1. **`ALLOWED_ADMIN_ORIGIN`**: origen HTTPS exacto y definitivo del panel en Vercel (por ejemplo `https://admin-comundoc.tudominio.org`), sin barra final ni previews `.run.app`.
-2. **`ADMIN_RECOVERY_KEY`**: clave numérica secreta de exactamente **22 dígitos** almacenada únicamente en Convex Secrets (nunca en código ni en Vercel).
-3. Verifica que `adminAuth:getDeviceSecurityStatus` devuelva:
-   ```json
-   {
-     "configured": true,
-     "enforcementEnabled": true,
-     "allowedOrigin": "https://tu-dominio-estable.vercel.app"
-   }
-   ```
-4. Implementa también la mutación `adminCatalog:upsertCategory({ sessionToken, operationGrant, slug, title, description, sortOrder, status })` protegida por `sessionToken` y `operationGrant` de un solo uso.
+1. **`COMUNDOC_ADMIN_ALLOWED_ORIGIN`**: origen HTTPS exacto y definitivo del panel web en Vercel (por ejemplo `https://admin-comundoc.tudominio.org`), sin barra final ni dominios `.run.app` o `localhost`.
+2. **`COMUNDOC_ADMIN_DEVICE_RECOVERY_KEY`**: clave numérica secreta de exactamente **22 dígitos** generada de forma segura fuera del repositorio.
+3. **`COMUNDOC_ADMIN_DEVICE_ENFORCEMENT`**:
+   - Para el primer enrolamiento desde tu dominio definitivo: déjalo sin definir o en `transition` (el cliente web igualmente exige DeviceAuth completo y firmas criptográficas).
+   - Una vez confirmado tu acceso y actualizado tu PIN/contraseña en tu navegador definitivo, cámbialo a **`strict`** para bloquear cualquier método heredado en el servidor.
+4. **`COMUNDOC_ADMIN_BOOTSTRAP_PASSWORD`**: únicamente si inicializas el usuario `admin` por primera vez; elimínala inmediatamente después del cambio obligatorio de contraseña.
+
+---
+
+## Despliegue del backend Convex desde este proyecto web
+
+`scripts/deploy-convex.mjs` valida de forma estricta que `CONVEX_DEPLOY_KEY` esté configurada en el entorno secreto y pertenezca exclusivamente al despliegue `famous-emu-297` (sin imprimir jamás el valor del secreto):
+
+```bash
+npm run typecheck
+npm run test:convex
+npm run deploy:convex
+```
+
+> Nota: `npm run convex:codegen` usa `npx convex codegen --typecheck=disable` y requiere que el proyecto esté enlazado a Convex (`CONVEX_DEPLOY_KEY` o sesión CLI). Sin clave, los tipos actuales en `convex/_generated/*` siguen permitiendo validar `npm run typecheck` y las pruebas locales de forma aislada.
 
 ---
 
 ## Despliegue en Vercel (dominio HTTPS estable)
 
-`vercel.json` ya está configurado para Vite (`dist/`), reescritura SPA, encabezados de seguridad estrictos (`CSP` compatible con Convex HTTPS/WSS y tipografías locales del sistema, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `frame-ancestors 'none'`) y control de caché para `sw.js` e `index.html`.
+`vercel.json` está configurado para Vite (`dist/`), rutas SPA y cabeceras de seguridad (`CSP` compatible con Convex HTTPS/WSS y tipografías locales del sistema, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `frame-ancestors 'none'`).
 
-1. Crea un proyecto en Vercel conectado al repositorio de **ComunDoc Admin** (Framework Preset: **Vite**).
-2. En **Environment Variables** del proyecto en Vercel define únicamente:
+1. Conecta este repositorio a un proyecto en Vercel (Framework Preset: **Vite**).
+2. En **Environment Variables** de Vercel agrega únicamente:
    - `VITE_CONVEX_URL` = `https://famous-emu-297.convex.cloud`
-3. Asigna un **dominio HTTPS estable** (custom domain o URL de producción fija de Vercel; no uses URLs de preview efímeras como `allowedOrigin`).
-4. Copia ese origen exacto (`https://...`) en el Secret `ALLOWED_ADMIN_ORIGIN` de Convex y realiza el despliegue de producción en Vercel.
-5. En tu primer acceso desde la computadora autorizada, confirma el registro de navegador único (`confirmEnrollment`) y actualiza tu contraseña/PIN desde **Seguridad**.
+3. Asigna un **dominio HTTPS estable** en Vercel.
+4. Copia ese origen exacto (`https://...`) en `COMUNDOC_ADMIN_ALLOWED_ORIGIN` de Convex y despliega primero el backend (`npm run deploy:convex`) y luego producción en Vercel.
+5. Ingresa desde tu computadora definitiva (nunca desde previews temporales `.run.app`), confirma el enrolamiento único de navegador, cambia la contraseña inicial y configura `COMUNDOC_ADMIN_DEVICE_ENFORCEMENT=strict` en Convex.
 
 ---
 
 ## Instalación como PWA (computadora y móvil)
 
-Una vez desplegada en su dominio HTTPS estable:
+Una vez desplegada en tu dominio HTTPS estable:
 
-- **Desde el panel (recomendado):** inicia sesión, abre la pestaña **Seguridad** y pulsa **Instalar aplicación** en la tarjeta *Aplicación instalable (PWA)*.
-- **Desde el menú nativo del navegador:**
-  - **Escritorio (Chrome / Edge):** icono de instalación en la barra de direcciones o menú *Instalar ComunDoc Admin*.
-  - **Android (Chrome):** menú *Instalar aplicación*.
-  - **iOS (Safari):** botón *Compartir* → *Añadir a pantalla de inicio*.
+- **Desde el panel (recomendado):** inicia sesión, abre **Seguridad** y pulsa **Instalar aplicación** en la tarjeta *Aplicación instalable (PWA)*.
+- **Desde el menú nativo del navegador:** Chrome/Edge en escritorio, Chrome en Android o *Compartir → Añadir a pantalla de inicio* en iOS/Safari.
 
-Al instalar o actualizar la PWA sobre el **mismo dominio HTTPS y navegador**, la identidad criptográfica almacenada en `IndexedDB` (`comundoc-admin-device-auth`) se preserva intacta.
+La identidad criptográfica almacenada en `IndexedDB` (`comundoc-admin-device-auth`) se preserva al actualizar la PWA dentro del mismo dominio HTTPS y navegador.
 
 ---
 
-## Inicialización de categorías faltantes
-
-Tras iniciar sesión, si faltan categorías oficiales en `adminCatalog:listCategories`, el panel mostrará un aviso en **Cargar documentos** y en **Borradores y publicados** con el botón **Inicializar categorías faltantes**. Al pulsarlo podrás revisar exactamente qué slugs se crearán y confirmar la operación; las categorías ya existentes nunca se modifican ni sobrescriben.
-
----
-
-## Desarrollo y verificación local
+## Scripts de verificación
 
 ```bash
 npm install
-npm run lint
+npm run typecheck
+npm run test:convex
+npm run test:all
 npm run build
-npx tsx scripts/verify-all.ts
 ```

@@ -2,6 +2,7 @@ import {
   ALLOWED_CATEGORY_SLUGS,
   LIMITS,
   type DocumentParseResult,
+  type DocumentSectionInput,
   type EditableDocumentMetadata,
   type HierarchyLevel,
   type KnownCategorySlug,
@@ -10,19 +11,32 @@ import {
   type ParserIssue,
 } from '../types/comundoc.ts';
 import {
+  buildConstitutionSections,
+  buildTransformationSections,
+  cleanDocumentLinesForAndroid,
+  parseConstitutionFromSections,
+  parseTransformationAxesFromSections,
+  stripDuplicatedHeadingFromBody,
+  type CleanedLineItem,
+} from './androidStructureParsers.ts';
+import {
+  classifyEditorialDocument,
+  type StructuralProfile,
+} from './editorialClassifier.ts';
+import {
   isSafeHttpUrl,
   normalizeCategoryDisplayName,
   utf8ByteLength,
 } from './validation.ts';
 
-const PAGE_MARKER_RE = /^\[P[ÁA]GINA\s+(\d+)\s*\]$/i;
+const PAGE_MARKER_RE = /^\[\s*P[ÁA]G(?:INA|\.)?\s+(\d+)\s*\]$/i;
 const MARKDOWN_HEADING_RE = /^(#{1,3})\s+(.+?)\s*$/;
 const TITLE_RE =
-  /^T[ÍI]TULO\s+(?:[IVXLCDM]+|\d+|PRELIMINAR|[ÚU]NICO|PRIMERO|SEGUNDO|TERCERO|CUARTO|QUINTO)(?:[\s.:—–-].*)?$/i;
+  /^T[ÍI]TULO\s+(?:[IVXLCDM]+|\d+|PRELIMINAR|[ÚU]NICO|PRIMERO|SEGUNDO|TERCERO|CUARTO|QUINTO|SEXTO|S[ÉE]PTIMO|OCTAVO|NOVENO|D[ÉE]CIMO|UND[ÉE]CIMO)(?:[\s.:—–-].*)?$/i;
 const CHAPTER_RE =
-  /^CAP[ÍI]TULO\s+(?:[IVXLCDM]+|\d+|[ÚU]NICO|PRIMERO|SEGUNDO|TERCERO|CUARTO|QUINTO)(?:[\s.:—–-].*)?$/i;
+  /^CAP[ÍI]TULO\s+(?:[IVXLCDM]+|\d+|[ÚU]NICO|PRIMERO|SEGUNDO|TERCERO|CUARTO|QUINTO|SEXTO|S[ÉE]PTIMO|OCTAVO|NOVENO|D[ÉE]CIMO)(?:[\s.:—–-].*)?$/i;
 const SECTION_RE =
-  /^(?:SECCI[ÓO]N|ANEXO|DISPOSICI[ÓO]N)\s+(?:[IVXLCDM]+|\d+|TRANSITORIA|FINAL|ADICIONAL|DEROGATORIA|[ÚU]NICA|PRIMERA|SEGUNDA|TERCERA|CUARTA|QUINTA|ESPECIAL)(?:[\s.:—–-].*)?$/i;
+  /^(?:SECCI[ÓO]N|ANEXO|DISPOSICI[ÓO]N(?:ES)?)\s+(?:[IVXLCDM]+|\d+|TRANSITORIA(?:S)?|FINAL(?:ES)?|ADICIONAL(?:ES)?|DEROGATORIA(?:S)?|[ÚU]NICA|PRIMERA|SEGUNDA|TERCERA|CUARTA|QUINTA|ESPECIAL(?:ES)?)(?:[\s.:—–-].*)?$/i;
 const ARTICLE_RE =
   /^(ART[ÍI]CULO\s+(?:\d+(?:\.\d+)*|[IVXLCDM]+|[ÚU]NICO)\s*(?:[.°º:\-–—]+)?)(?:\s+(.*))?$/i;
 
@@ -83,7 +97,11 @@ function parseComundocHeader(rawText: string): {
   issues: ParserIssue[];
 } {
   const issues: ParserIssue[] = [];
-  const normalizedLines = rawText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const normalizedLines = rawText
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .split('\n');
 
   let firstNonEmpty = -1;
   for (let i = 0; i < normalizedLines.length; i += 1) {
@@ -93,7 +111,10 @@ function parseComundocHeader(rawText: string): {
     }
   }
 
-  if (firstNonEmpty === -1 || normalizedLines[firstNonEmpty].trim().toUpperCase() !== 'COMUNDOC/1') {
+  if (
+    firstNonEmpty === -1 ||
+    normalizedLines[firstNonEmpty].trim().toUpperCase() !== 'COMUNDOC/1'
+  ) {
     return {
       hasHeader: false,
       headerMetadata: {},
@@ -199,7 +220,8 @@ function parseComundocHeader(rawText: string): {
           issues.push({
             level: 'warning',
             code: 'COMUNDOC_HEADER_INVALID_URL',
-            message: 'La URL indicada en la cabecera COMUNDOC/1 no usa http:// o https:// y fue omitida.',
+            message:
+              'La URL indicada en la cabecera COMUNDOC/1 no usa http:// o https:// y fue omitida.',
           });
         }
         break;
@@ -257,103 +279,26 @@ function cleanFileNameToTitle(fileName: string): string {
     .trim();
 }
 
-function detectSuggestions(
+function extractSuggestedTitle(
   fileName: string,
   firstLines: string[],
   headerMetadata: ParsedHeaderMetadata
-): {
-  suggestedTitle: string;
-  suggestedCategorySlug?: KnownCategorySlug;
-  suggestedDocumentType?: string;
-  suggestionReason?: string;
-} {
-  let suggestedTitle = headerMetadata.title?.trim() || '';
-  if (!suggestedTitle) {
-    for (const line of firstLines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      if (PAGE_MARKER_RE.test(trimmed)) continue;
-      const mdMatch = trimmed.match(MARKDOWN_HEADING_RE);
-      const candidate = (mdMatch ? mdMatch[2] : trimmed).trim();
-      if (candidate.length >= 3) {
-        suggestedTitle = candidate.slice(0, LIMITS.MAX_HEADING_LENGTH);
-        break;
-      }
+): string {
+  const fromHeader = headerMetadata.title?.trim();
+  if (fromHeader) return fromHeader;
+
+  for (const line of firstLines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (PAGE_MARKER_RE.test(trimmed)) continue;
+    const mdMatch = trimmed.match(MARKDOWN_HEADING_RE);
+    const candidate = (mdMatch ? mdMatch[2] : trimmed).trim();
+    if (candidate.length >= 3) {
+      return candidate.slice(0, LIMITS.MAX_HEADING_LENGTH);
     }
   }
-  if (!suggestedTitle) {
-    suggestedTitle = cleanFileNameToTitle(fileName) || 'Documento sin título';
-  }
 
-  if (
-    headerMetadata.categorySlug &&
-    (ALLOWED_CATEGORY_SLUGS as readonly string[]).includes(headerMetadata.categorySlug)
-  ) {
-    return {
-      suggestedTitle,
-      suggestedCategorySlug: headerMetadata.categorySlug as KnownCategorySlug,
-      suggestedDocumentType: headerMetadata.documentType,
-      suggestionReason: 'Definido en cabecera COMUNDOC/1',
-    };
-  }
-
-  const probe = normalizeCategoryDisplayName(
-    `${suggestedTitle} ${fileName}`
-  ).replace(/_/g, ' ');
-
-  if (/\b(constitucion|decreto|resolucion|codigo|reglamento)\b/.test(probe) || /\bley\s+\d+/.test(probe)) {
-    return {
-      suggestedTitle,
-      suggestedCategorySlug: 'legislacion',
-      suggestedDocumentType: headerMetadata.documentType || 'Normativa',
-      suggestionReason: 'Pista en el título o nombre de archivo',
-    };
-  }
-  if (/\b(congreso|pleno|comite central)\b/.test(probe)) {
-    return {
-      suggestedTitle,
-      suggestedCategorySlug: 'congresos_y_plenos',
-      suggestedDocumentType: headerMetadata.documentType || 'Documento de congreso o pleno',
-      suggestionReason: 'Pista en el título o nombre de archivo',
-    };
-  }
-  if (/\b(discurso|intervencion|alocucion|palabras)\b/.test(probe)) {
-    return {
-      suggestedTitle,
-      suggestedCategorySlug: 'discursos',
-      suggestedDocumentType: headerMetadata.documentType || 'Discurso',
-      suggestionReason: 'Pista en el título o nombre de archivo',
-    };
-  }
-  if (/\b(transformaciones|lineamientos|modelo economico|conceptualizacion)\b/.test(probe)) {
-    return {
-      suggestedTitle,
-      suggestedCategorySlug: 'transformaciones_economicas_sociales',
-      suggestedDocumentType: headerMetadata.documentType || 'Documento programático',
-      suggestionReason: 'Pista en el título o nombre de archivo',
-    };
-  }
-  if (/\b(manual|guia|material de estudio|cartilla|cuaderno)\b/.test(probe)) {
-    return {
-      suggestedTitle,
-      suggestedCategorySlug: 'materiales_de_estudio',
-      suggestedDocumentType: headerMetadata.documentType || 'Material de estudio',
-      suggestionReason: 'Pista en el título o nombre de archivo',
-    };
-  }
-  if (/\b(partido|estatutos|militante|pcc)\b/.test(probe)) {
-    return {
-      suggestedTitle,
-      suggestedCategorySlug: 'partido',
-      suggestedDocumentType: headerMetadata.documentType || 'Documento del partido',
-      suggestionReason: 'Pista en el título o nombre de archivo',
-    };
-  }
-
-  return {
-    suggestedTitle,
-    suggestedDocumentType: headerMetadata.documentType,
-  };
+  return cleanFileNameToTitle(fileName) || 'Documento sin título';
 }
 
 interface RawSectionDraft {
@@ -362,7 +307,6 @@ interface RawSectionDraft {
   currentParagraphLines: string[];
   pageReference?: string;
   hierarchyLevel: HierarchyLevel;
-  inlineBodyPresent?: boolean;
 }
 
 function flushCurrentParagraph(draft: RawSectionDraft) {
@@ -375,7 +319,7 @@ function flushCurrentParagraph(draft: RawSectionDraft) {
   }
 }
 
-function detectStructuralLine(line: string): {
+function detectGenericStructuralLine(line: string): {
   heading: string;
   inlineBody?: string;
   hierarchyLevel: HierarchyLevel;
@@ -426,7 +370,10 @@ function detectStructuralLine(line: string): {
   return null;
 }
 
-function splitParagraphsByMaxBytes(paragraphs: string[], maxBytes: number): {
+function splitParagraphsByMaxBytes(
+  paragraphs: string[],
+  maxBytes: number
+): {
   chunks: string[];
   oversizedSingleParagraphBytes?: number;
 } {
@@ -444,7 +391,10 @@ function splitParagraphsByMaxBytes(paragraphs: string[], maxBytes: number): {
     }
 
     const separatorBytes = current.length > 0 ? 2 : 0; // "\n\n"
-    if (current.length > 0 && currentBytes + separatorBytes + paraBytes > maxBytes) {
+    if (
+      current.length > 0 &&
+      currentBytes + separatorBytes + paraBytes > maxBytes
+    ) {
       chunks.push(current.join('\n\n'));
       current = [para];
       currentBytes = paraBytes;
@@ -461,16 +411,11 @@ function splitParagraphsByMaxBytes(paragraphs: string[], maxBytes: number): {
   return { chunks };
 }
 
-export function parseDocumentText(rawText: string, fileName: string): DocumentParseResult {
-  const headerResult = parseComundocHeader(rawText);
-  const issues: ParserIssue[] = [...headerResult.issues];
-
-  const normalizedContent = normalizeTextForHash(headerResult.bodyText);
-  const lines = headerResult.bodyText.split('\n');
-
-  let currentPageRef: string | undefined;
-  let maxPageNumber: number | undefined = headerResult.headerMetadata.pageCount;
-
+function buildGenericSections(
+  cleanedLines: readonly CleanedLineItem[],
+  fallbackTitle: string,
+  issues: ParserIssue[]
+): ParsedSection[] {
   const rawDrafts: RawSectionDraft[] = [];
   let activeDraft: RawSectionDraft | null = null;
 
@@ -481,16 +426,9 @@ export function parseDocumentText(rawText: string, fileName: string): DocumentPa
     activeDraft = null;
   };
 
-  const firstContentLines = lines.slice(0, 20);
-  const suggestions = detectSuggestions(
-    fileName,
-    firstContentLines,
-    headerResult.headerMetadata
-  );
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const rawLine = lines[i];
-    const trimmed = rawLine.trim();
+  for (const item of cleanedLines) {
+    const trimmed = item.text.trim();
+    const pageRef = item.pageNumber ? `Pág. ${item.pageNumber}` : undefined;
 
     if (!trimmed) {
       if (activeDraft) {
@@ -499,58 +437,50 @@ export function parseDocumentText(rawText: string, fileName: string): DocumentPa
       continue;
     }
 
-    const pageMatch = trimmed.match(PAGE_MARKER_RE);
-    if (pageMatch) {
-      const pageNum = Number(pageMatch[1]);
-      if (Number.isInteger(pageNum) && pageNum > 0) {
-        currentPageRef = `Pág. ${pageNum}`;
-        if (!maxPageNumber || pageNum > maxPageNumber) {
-          maxPageNumber = pageNum;
-        }
-        if (activeDraft && !activeDraft.pageReference) {
-          activeDraft.pageReference = currentPageRef;
-        }
-      }
-      continue;
-    }
-
-    const structural = detectStructuralLine(rawLine);
+    const structural = detectGenericStructuralLine(trimmed);
     if (structural) {
       pushActiveDraft();
       activeDraft = {
         heading: structural.heading,
         paragraphs: [],
-        currentParagraphLines: structural.inlineBody ? [structural.inlineBody] : [],
-        pageReference: currentPageRef,
+        currentParagraphLines: structural.inlineBody
+          ? [structural.inlineBody]
+          : [],
+        pageReference: pageRef,
         hierarchyLevel: structural.hierarchyLevel,
-        inlineBodyPresent: Boolean(structural.inlineBody),
       };
       continue;
     }
 
     if (!activeDraft) {
       activeDraft = {
-        heading: suggestions.suggestedTitle || 'Inicio',
+        heading: fallbackTitle || 'Inicio',
         paragraphs: [],
         currentParagraphLines: [trimmed],
-        pageReference: currentPageRef,
+        pageReference: pageRef,
         hierarchyLevel: 'paragraph',
       };
     } else {
       activeDraft.currentParagraphLines.push(trimmed);
+      if (!activeDraft.pageReference && pageRef) {
+        activeDraft.pageReference = pageRef;
+      }
     }
   }
 
   pushActiveDraft();
 
-  // Convertir borradores en secciones respetando 60 KB UTF-8 y 180 chars de encabezado
   const sections: ParsedSection[] = [];
   let splitBlockCount = 0;
 
   for (const draft of rawDrafts) {
-    const paragraphs =
-      draft.paragraphs.length > 0 ? draft.paragraphs : [draft.heading];
-    const fullBody = paragraphs.join('\n\n');
+    const rawBody =
+      draft.paragraphs.length > 0 ? draft.paragraphs.join('\n\n') : '';
+    const dedupBody = stripDuplicatedHeadingFromBody(draft.heading, rawBody);
+    const effectiveParagraphs = dedupBody
+      ? dedupBody.split(/\n{2,}/).filter((p) => p.trim().length > 0)
+      : [draft.heading];
+    const fullBody = effectiveParagraphs.join('\n\n');
     const fullBodyBytes = utf8ByteLength(fullBody);
 
     if (draft.heading.length > LIMITS.MAX_HEADING_LENGTH) {
@@ -575,9 +505,8 @@ export function parseDocumentText(rawText: string, fileName: string): DocumentPa
       continue;
     }
 
-    // Dividir bloque grande por párrafos sin truncar
     const split = splitParagraphsByMaxBytes(
-      paragraphs,
+      effectiveParagraphs,
       LIMITS.MAX_SECTION_BODY_BYTES
     );
 
@@ -637,11 +566,62 @@ export function parseDocumentText(rawText: string, fileName: string): DocumentPa
     });
   }
 
+  return sections;
+}
+
+export interface ParseDocumentOptions {
+  forcedProfile?: StructuralProfile;
+}
+
+export function parseDocumentText(
+  rawText: string,
+  fileName: string,
+  options?: ParseDocumentOptions
+): DocumentParseResult {
+  const headerResult = parseComundocHeader(rawText);
+  const issues: ParserIssue[] = [...headerResult.issues];
+
+  const normalizedContent = normalizeTextForHash(headerResult.bodyText);
+  const cleaned = cleanDocumentLinesForAndroid(headerResult.bodyText);
+
+  const firstContentLines = cleaned.lines
+    .map((l) => l.text)
+    .filter(Boolean)
+    .slice(0, 25);
+  const suggestedTitle = extractSuggestedTitle(
+    fileName,
+    firstContentLines,
+    headerResult.headerMetadata
+  );
+
+  const sampleText = cleaned.lines
+    .map((l) => l.text)
+    .join('\n')
+    .slice(0, 12000);
+
+  const classification = classifyEditorialDocument({
+    title: suggestedTitle,
+    fileName,
+    sampleText,
+    headerMetadata: headerResult.headerMetadata,
+  });
+
+  const effectiveProfile: StructuralProfile =
+    options?.forcedProfile ?? classification.structuralProfile;
+
+  const sections =
+    effectiveProfile === 'constitution'
+      ? buildConstitutionSections(cleaned.lines, suggestedTitle, issues)
+      : effectiveProfile === 'transformations'
+        ? buildTransformationSections(cleaned.lines, suggestedTitle, issues)
+        : buildGenericSections(cleaned.lines, suggestedTitle, issues);
+
   if (sections.length === 0) {
     issues.push({
       level: 'error',
       code: 'EMPTY_DOCUMENT',
-      message: 'El archivo no contiene texto aprovechable tras quitar marcadores y cabeceras.',
+      message:
+        'El archivo no contiene texto aprovechable tras quitar marcadores y cabeceras.',
     });
   }
 
@@ -659,13 +639,32 @@ export function parseDocumentText(rawText: string, fileName: string): DocumentPa
     });
   }
 
-  if (!headerResult.hasHeader && !suggestions.suggestedCategorySlug) {
+  if (classification.ambiguityWarning) {
     issues.push({
       level: 'warning',
-      code: 'CATEGORY_REQUIRED',
-      message: 'No se pudo sugerir categoría con certeza; selecciónala manualmente antes de guardar.',
+      code:
+        classification.confidence === 'ambiguous'
+          ? 'CLASSIFICATION_AMBIGUOUS'
+          : 'CATEGORY_REQUIRED',
+      message: classification.ambiguityWarning,
     });
   }
+
+  // Auditoría estructural específica según perfil detectado (alertas, nunca inventa contenido)
+  if (effectiveProfile === 'constitution' && sections.length > 0) {
+    const preview = parseConstitutionFromSections(sections);
+    for (const anomaly of preview.anomalies) {
+      issues.push(anomaly);
+    }
+  } else if (effectiveProfile === 'transformations' && sections.length > 0) {
+    const preview = parseTransformationAxesFromSections(sections);
+    for (const anomaly of preview.anomalies) {
+      issues.push(anomaly);
+    }
+  }
+
+  const maxPageNumber =
+    headerResult.headerMetadata.pageCount ?? cleaned.maxPageNumber;
 
   return {
     hasComundocHeader: headerResult.hasHeader,
@@ -675,10 +674,125 @@ export function parseDocumentText(rawText: string, fileName: string): DocumentPa
     pageCount: maxPageNumber,
     totalBytes: utf8ByteLength(normalizedContent),
     issues,
-    suggestedTitle: suggestions.suggestedTitle,
-    suggestedCategorySlug: suggestions.suggestedCategorySlug,
-    suggestedDocumentType: suggestions.suggestedDocumentType,
-    suggestionReason: suggestions.suggestionReason,
+    suggestedTitle,
+    suggestedCategorySlug:
+      classification.confidence === 'unambiguous'
+        ? classification.suggestedCategorySlug
+        : undefined,
+    suggestedDocumentType: classification.suggestedDocumentType,
+    suggestedAuthor: classification.suggestedAuthor,
+    suggestedSpeakerId: classification.suggestedSpeakerId,
+    suggestedCongressOrPlenum: classification.suggestedCongressOrPlenum,
+    suggestedTags: classification.suggestedTags,
+    suggestionReason: classification.reason,
+    classificationConfidence: classification.confidence,
+    ambiguityWarning: classification.ambiguityWarning,
+    structuralProfile: effectiveProfile,
+    pageMarkersRemoved: cleaned.pageMarkersRemoved,
+    mergedLineBreaks: cleaned.mergedLineBreaks,
+  };
+}
+
+/**
+ * Recalcula índices, tamaños UTF-8, validaciones técnicas y auditoría estructural
+ * tras editar/reordenar secciones manualmente en el editor.
+ */
+export function recalculateParsedSections(
+  sectionsInput: readonly DocumentSectionInput[],
+  structuralProfile: StructuralProfile = 'generic'
+): {
+  sections: ParsedSection[];
+  issues: ParserIssue[];
+  normalizedContent: string;
+  totalBytes: number;
+} {
+  const issues: ParserIssue[] = [];
+  const sections: ParsedSection[] = sectionsInput.map((raw, idx) => {
+    const heading = raw.heading;
+    const body = raw.body;
+    const headingLength = heading.trim().length;
+    const bodyBytes = utf8ByteLength(body);
+
+    if (!heading.trim()) {
+      issues.push({
+        level: 'error',
+        code: 'EMPTY_SECTION_HEADING',
+        sectionIndex: idx + 1,
+        message: `La sección ${idx + 1} tiene el encabezado vacío.`,
+      });
+    } else if (headingLength > LIMITS.MAX_HEADING_LENGTH) {
+      issues.push({
+        level: 'error',
+        code: 'HEADING_TOO_LONG',
+        sectionIndex: idx + 1,
+        message: `El encabezado de la sección ${idx + 1} tiene ${headingLength} caracteres y supera el máximo de ${LIMITS.MAX_HEADING_LENGTH}.`,
+      });
+    }
+
+    if (!body.trim()) {
+      issues.push({
+        level: 'error',
+        code: 'EMPTY_SECTION_BODY',
+        sectionIndex: idx + 1,
+        message: `La sección ${idx + 1} ("${heading.slice(0, 48)}") tiene el cuerpo vacío.`,
+      });
+    } else if (bodyBytes > LIMITS.MAX_SECTION_BODY_BYTES) {
+      issues.push({
+        level: 'error',
+        code: 'SECTION_BODY_TOO_LARGE',
+        sectionIndex: idx + 1,
+        message: `La sección ${idx + 1} ("${heading.slice(0, 48)}") ocupa ${Math.ceil(bodyBytes / 1024)} KB UTF-8 y supera el límite de 60 KB. Divídela en dos secciones sin truncar.`,
+      });
+    }
+
+    return {
+      orderIndex: idx,
+      heading,
+      body,
+      pageReference: raw.pageReference?.trim() || undefined,
+      hierarchyLevel: raw.hierarchyLevel || 'section',
+      bodyBytes,
+      headingLength,
+    };
+  });
+
+  if (sections.length === 0) {
+    issues.push({
+      level: 'error',
+      code: 'EMPTY_DOCUMENT',
+      message: 'El documento debe tener al menos una sección con contenido.',
+    });
+  } else if (sections.length > LIMITS.MAX_SECTIONS_PER_VERSION) {
+    issues.push({
+      level: 'error',
+      code: 'TOO_MANY_SECTIONS',
+      message: `El documento tiene ${sections.length} secciones y supera el límite de ${LIMITS.MAX_SECTIONS_PER_VERSION} secciones por versión.`,
+    });
+  } else if (sections.length >= 230) {
+    issues.push({
+      level: 'warning',
+      code: 'NEAR_SECTION_LIMIT',
+      message: `El documento tiene ${sections.length} de ${LIMITS.MAX_SECTIONS_PER_VERSION} secciones permitidas.`,
+    });
+  }
+
+  if (structuralProfile === 'constitution' && sections.length > 0) {
+    const preview = parseConstitutionFromSections(sections);
+    issues.push(...preview.anomalies);
+  } else if (structuralProfile === 'transformations' && sections.length > 0) {
+    const preview = parseTransformationAxesFromSections(sections);
+    issues.push(...preview.anomalies);
+  }
+
+  const normalizedContent = normalizeTextForHash(
+    sections.map((s) => `${s.heading.trim()}\n${s.body.trim()}`).join('\n\n')
+  );
+
+  return {
+    sections,
+    issues,
+    normalizedContent,
+    totalBytes: utf8ByteLength(normalizedContent),
   };
 }
 
@@ -686,16 +800,39 @@ export function buildInitialMetadata(
   parseResult: DocumentParseResult
 ): EditableDocumentMetadata {
   const h = parseResult.headerMetadata;
+  const isUnambiguous =
+    Boolean(h.categorySlug) ||
+    parseResult.classificationConfidence === 'unambiguous';
+
+  const mergedTags: string[] = [];
+  const seen = new Set<string>();
+  const pushTag = (t: string) => {
+    const clean = t.trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    mergedTags.push(clean);
+  };
+
+  for (const t of h.tags ?? []) pushTag(t);
+  if (isUnambiguous) {
+    for (const t of parseResult.suggestedTags ?? []) pushTag(t);
+  }
+
   return {
-    categorySlug: h.categorySlug || parseResult.suggestedCategorySlug || '',
+    categorySlug: h.categorySlug || (isUnambiguous ? parseResult.suggestedCategorySlug || '' : ''),
     title: h.title || parseResult.suggestedTitle || '',
     subtitle: h.subtitle || '',
     summary: h.summary || '',
-    author: h.author || '',
+    author: h.author || (isUnambiguous ? parseResult.suggestedAuthor || '' : ''),
     topic: h.topic || '',
     documentCode: h.documentCode || '',
-    documentType: h.documentType || parseResult.suggestedDocumentType || '',
-    congressOrPlenum: h.congressOrPlenum || '',
+    documentType:
+      h.documentType || (isUnambiguous ? parseResult.suggestedDocumentType || '' : ''),
+    congressOrPlenum:
+      h.congressOrPlenum ||
+      (isUnambiguous ? parseResult.suggestedCongressOrPlenum || '' : ''),
     legislationStatus: '', // Nunca inferir vigencia legislativa
     externalKey: '',
     verificationStatus: 'pending_verification',
@@ -706,7 +843,7 @@ export function buildInitialMetadata(
     publishedDate: h.publishedDate || '',
     versionLabel: h.versionLabel || 'v1.0',
     changeNote: h.changeNote || '',
-    tagsText: h.tags ? h.tags.join(', ') : '',
+    tagsText: mergedTags.join(', '),
     sortOrderText: '',
     pageCountText: parseResult.pageCount ? String(parseResult.pageCount) : '',
     extractionMethod: 'txt_utf8',

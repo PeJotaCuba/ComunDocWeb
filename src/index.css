@@ -3,12 +3,13 @@
 @theme {
   --color-canvas: #FAF8F4;
   --color-surface: #FFFFFF;
-  --color-surface-muted: #F3F0E9;
-  --color-border: #E0DBD0;
+  --color-surface-muted: #F3EFE7;
+  --color-surface-subtle: #F7F4EE;
+  --color-border: #E2DDD2;
   --color-border-strong: #C9C2B3;
   --color-ink: #17202E;
-  --color-ink-muted: #525E70;
-  --color-ink-subtle: #6D7787;
+  --color-ink-muted: #4C586A;
+  --color-ink-subtle: #667080;
   --color-brand: #0C3168;
   --color-brand-hover: #09244D;
   --color-brand-soft: #EDF2F8;
@@ -20,7 +21,8 @@
   --color-warn: #8A5306;
   --color-warn-soft: #FBF4E7;
 
-  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-serif: Georgia, "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, serif;
+  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
 }
 
@@ -29,6 +31,7 @@
     background-color: var(--color-canvas);
     color: var(--color-ink);
     font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
   }
 
   body {
@@ -42,6 +45,11 @@
     outline: 2px solid var(--color-brand);
     outline-offset: 2px;
   }
+}
+
+.font-editorial {
+  font-family: var(--font-serif);
+  text-wrap: balance;
 }
 
 .tabular-nums {

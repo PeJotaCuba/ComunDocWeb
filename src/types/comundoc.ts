@@ -227,7 +227,80 @@ export interface DocumentParseResult {
   suggestedTitle: string;
   suggestedCategorySlug?: KnownCategorySlug;
   suggestedDocumentType?: string;
+  suggestedAuthor?: string;
+  suggestedSpeakerId?: AuthorSpeakerId;
+  suggestedCongressOrPlenum?: string;
+  suggestedTags?: string[];
   suggestionReason?: string;
+  classificationConfidence?: 'unambiguous' | 'ambiguous' | 'none';
+  ambiguityWarning?: string;
+  structuralProfile?: 'constitution' | 'transformations' | 'generic';
+  pageMarkersRemoved?: number;
+  mergedLineBreaks?: number;
+}
+
+export type AuthorSpeakerId =
+  | 'fidel-castro-ruz'
+  | 'raul-castro-ruz'
+  | 'miguel-diaz-canel-bermudez';
+
+export interface AuthorPortraitSummary {
+  speakerId: AuthorSpeakerId;
+  displayName: string;
+  hasPortrait: boolean;
+  imageStorageId?: string;
+  imageUrl?: string;
+  imageAlt?: string;
+  imageCredit?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  revision: number;
+  updatedAt: number | null;
+}
+
+export interface UpsertAuthorPortraitArgs {
+  sessionToken: string;
+  operationGrant?: string;
+  speakerId: AuthorSpeakerId;
+  imageStorageId?: string;
+  imageUrl?: string;
+  imageAlt?: string;
+  imageCredit?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+}
+
+export type HomeHighlightTargetType = 'document' | 'news';
+
+export interface AdminHomeHighlightItem {
+  _id: string;
+  targetType: HomeHighlightTargetType;
+  targetId: string;
+  title: string;
+  summary: string;
+  categorySlug?: string;
+  sourceName?: string;
+  publishedDate?: string;
+  targetStatus: DocumentStatus | null;
+  isTargetAvailable: boolean;
+  isVisibleOnHome: boolean;
+  sortOrder: number;
+  isFeatured: boolean;
+  updatedAt: number;
+}
+
+export interface HomeHighlightCandidate {
+  targetType: HomeHighlightTargetType;
+  targetId: string;
+  title: string;
+  categorySlug?: string;
+  sourceName?: string;
+  publishedDate?: string;
+}
+
+export interface AvailableHomeHighlightCandidates {
+  documents: HomeHighlightCandidate[];
+  news: HomeHighlightCandidate[];
 }
 
 export interface EditableDocumentMetadata {
@@ -302,6 +375,8 @@ export interface DuplicateCheckResult {
 export interface ImportDocumentArgs {
   sessionToken: string;
   operationGrant?: string;
+  targetDocumentId?: string;
+  allowNewVersionOnDuplicate?: boolean;
   categorySlug: string;
   title: string;
   subtitle?: string;
@@ -335,6 +410,57 @@ export interface ImportDocumentArgs {
   sections: DocumentSectionInput[];
 }
 
+export interface UpdateDocumentArgs {
+  sessionToken: string;
+  operationGrant?: string;
+  documentId: string;
+  categorySlug: string;
+  title: string;
+  subtitle?: string;
+  summary?: string;
+  author?: string;
+  topic?: string;
+  documentCode?: string;
+  documentType?: string;
+  congressOrPlenum?: string;
+  legislationStatus?: LegislationStatus;
+  externalKey?: string;
+  verificationStatus?: VerificationStatus;
+  reuseAuthorization?: ReuseAuthorization;
+  sourceName?: string;
+  sourceUrl?: string;
+  sourceReference?: string;
+  publishedDate?: string;
+  tags?: string[];
+  sortOrder?: number;
+  status: DocumentStatus;
+}
+
+export interface AddDocumentVersionArgs {
+  sessionToken: string;
+  operationGrant?: string;
+  documentId: string;
+  versionLabel: string;
+  effectiveDate: string;
+  changeNote?: string;
+  sourceReference?: string;
+  status: DocumentStatus;
+  setAsCurrent: boolean;
+}
+
+export interface UpsertSectionArgs {
+  sessionToken: string;
+  operationGrant?: string;
+  sectionId?: string;
+  documentId: string;
+  versionId: string;
+  orderIndex: number;
+  heading: string;
+  body: string;
+  pageReference?: string;
+  hierarchyLevel?: HierarchyLevel;
+}
+
 export interface ImportDocumentResult {
   documentId: string;
   versionId: string;
@@ -357,6 +483,7 @@ export interface CatalogDocument {
   documentType?: string;
   congressOrPlenum?: string;
   legislationStatus?: LegislationStatus;
+  externalKey?: string;
   verificationStatus?: VerificationStatus;
   reuseAuthorization?: ReuseAuthorization;
   sourceName?: string;
@@ -366,9 +493,14 @@ export interface CatalogDocument {
   activeVersionId?: string;
   latestVersionId?: string;
   currentVersionId?: string;
+  currentVersionLabel?: string;
   versionLabel?: string;
+  versionCount?: number;
   sectionCount?: number;
   pageCount?: number;
+  tags?: string[];
+  sortOrder?: number;
+  revision?: number;
   sourceFileSha256?: string;
   contentSha256?: string;
   updatedAt?: number;
@@ -381,17 +513,21 @@ export interface DocumentVersion {
   id?: string;
   documentId?: string;
   versionLabel?: string;
+  effectiveDate?: string;
   status?: DocumentStatus | string;
   sectionCount?: number;
   pageCount?: number;
   changeNote?: string;
+  sourceReference?: string;
   sourceFileName?: string;
   sourceFileSha256?: string;
   contentSha256?: string;
   extractionMethod?: ExtractionMethod;
   isActive?: boolean;
+  isCurrent?: boolean;
   publishedAt?: number;
   createdAt?: number;
+  updatedAt?: number;
 }
 
 export interface StoredSection {
@@ -431,6 +567,7 @@ export interface QueueItem {
   duplicateResult?: DuplicateCheckResult;
   duplicateCheckError?: string;
   selected: boolean;
+  structuralReviewConfirmed?: boolean;
   operationStatus: QueueItemOperationStatus;
   operationMessage?: string;
   progressLabel?: string;

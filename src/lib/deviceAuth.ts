@@ -1,11 +1,18 @@
 import type {
+  AddDocumentVersionArgs,
   AdminSession,
+  AuthorSpeakerId,
   ConcreteCredentialType,
   CredentialType,
   DeviceLimitValue,
+  DocumentStatus,
+  HomeHighlightTargetType,
   ImportDocumentArgs,
   ImportDocumentResult,
+  UpdateDocumentArgs,
+  UpsertAuthorPortraitArgs,
   UpsertCategoryArgs,
+  UpsertSectionArgs,
 } from '../types/comundoc.ts';
 import type { ComunDocBackendClient } from './convexClient.ts';
 import {
@@ -69,6 +76,19 @@ export function detectDeviceAuthErrorCode(error: unknown): DeviceAuthErrorCode {
   return 'OTHER';
 }
 
+function stripUndefinedAndAuthKeys(
+  obj: Record<string, unknown>
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === 'sessionToken' || k === 'operationGrant' || v === undefined) {
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
 export interface DeviceAuthService {
   getDeviceSummary(): Promise<{ deviceId: string; publicKeyJwk: string }>;
   checkSecurityGate(currentOrigin: string): Promise<SecurityGateEvaluation>;
@@ -100,11 +120,66 @@ export interface DeviceAuthService {
   authorizedImportDocumentWithSections(
     params: ImportDocumentArgs
   ): Promise<ImportDocumentResult>;
+  authorizedUpdateDocument(
+    params: UpdateDocumentArgs
+  ): Promise<{ id: string; revision: number }>;
+  authorizedSetDocumentStatus(params: {
+    sessionToken: string;
+    documentId: string;
+    status: DocumentStatus;
+  }): Promise<{ id: string; status: DocumentStatus }>;
+  authorizedAddDocumentVersion(
+    params: AddDocumentVersionArgs
+  ): Promise<{ versionId: string }>;
+  authorizedUpsertSection(
+    params: UpsertSectionArgs
+  ): Promise<{ sectionId: string }>;
   authorizedPublishVersion(params: {
     sessionToken: string;
     documentId: string;
     versionId: string;
   }): Promise<unknown>;
+  authorizedGenerateAuthorPortraitUploadUrl(params: {
+    sessionToken: string;
+    mimeType: string;
+    sizeBytes?: number;
+  }): Promise<string>;
+  authorizedUpsertAuthorPortrait(
+    params: UpsertAuthorPortraitArgs
+  ): Promise<{
+    id: string;
+    speakerId: AuthorSpeakerId;
+    revision: number;
+    updatedAt: number;
+  }>;
+  authorizedRemoveAuthorPortrait(params: {
+    sessionToken: string;
+    speakerId: AuthorSpeakerId;
+  }): Promise<{
+    removed: boolean;
+    speakerId: AuthorSpeakerId;
+    revision: number;
+  }>;
+  authorizedAddHomeHighlight(params: {
+    sessionToken: string;
+    targetType: HomeHighlightTargetType;
+    documentId?: string;
+    newsId?: string;
+    setAsFeatured?: boolean;
+  }): Promise<{ id: string }>;
+  authorizedReorderHomeHighlights(params: {
+    sessionToken: string;
+    orderedIds: string[];
+  }): Promise<{ updated: number }>;
+  authorizedSetFeaturedHomeHighlight(params: {
+    sessionToken: string;
+    highlightId: string;
+    isFeatured: boolean;
+  }): Promise<{ id: string; isFeatured: boolean }>;
+  authorizedRemoveHomeHighlight(params: {
+    sessionToken: string;
+    highlightId: string;
+  }): Promise<{ removed: boolean }>;
   authorizedHomeHighlightMutation<TResult = unknown>(params: {
     sessionToken: string;
     operation: `adminHomeHighlights:${string}`;
@@ -259,7 +334,10 @@ export function createDeviceAuthService(params: {
       origin,
     });
 
-    if (!grantResult?.operationGrant || typeof grantResult.operationGrant !== 'string') {
+    if (
+      !grantResult?.operationGrant ||
+      typeof grantResult.operationGrant !== 'string'
+    ) {
       throw new Error(
         'El servidor no emitió un operationGrant válido para esta operación.'
       );
@@ -404,24 +482,86 @@ export function createDeviceAuthService(params: {
         sessionToken,
         operationGrant,
         mimeType,
-        sizeBytes,
+        ...(typeof sizeBytes === 'number' && Number.isFinite(sizeBytes)
+          ? { sizeBytes }
+          : {}),
       });
     },
 
     async authorizedImportDocumentWithSections(args) {
-      const { sessionToken, ...rest } = args;
-      const hashable: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(rest)) {
-        if (k === 'operationGrant' || v === undefined) continue;
-        hashable[k] = v;
-      }
+      const hashable = stripUndefinedAndAuthKeys(
+        args as unknown as Record<string, unknown>
+      );
       const operationGrant = await requestOperationGrant({
-        sessionToken,
+        sessionToken: args.sessionToken,
         operation: 'adminCatalog:importDocumentWithSections',
         args: hashable,
       });
       return backend.importDocumentWithSections({
-        ...args,
+        ...(hashable as unknown as Omit<ImportDocumentArgs, 'sessionToken'>),
+        sessionToken: args.sessionToken,
+        operationGrant,
+      });
+    },
+
+    async authorizedUpdateDocument(args) {
+      const hashable = stripUndefinedAndAuthKeys(
+        args as unknown as Record<string, unknown>
+      );
+      const operationGrant = await requestOperationGrant({
+        sessionToken: args.sessionToken,
+        operation: 'adminCatalog:updateDocument',
+        args: hashable,
+      });
+      return backend.updateDocument({
+        ...(hashable as unknown as Omit<UpdateDocumentArgs, 'sessionToken'>),
+        sessionToken: args.sessionToken,
+        operationGrant,
+      });
+    },
+
+    async authorizedSetDocumentStatus({ sessionToken, documentId, status }) {
+      const operationGrant = await requestOperationGrant({
+        sessionToken,
+        operation: 'adminCatalog:setDocumentStatus',
+        args: { documentId, status },
+      });
+      return backend.setDocumentStatus({
+        sessionToken,
+        operationGrant,
+        documentId,
+        status,
+      });
+    },
+
+    async authorizedAddDocumentVersion(args) {
+      const hashable = stripUndefinedAndAuthKeys(
+        args as unknown as Record<string, unknown>
+      );
+      const operationGrant = await requestOperationGrant({
+        sessionToken: args.sessionToken,
+        operation: 'adminCatalog:addDocumentVersion',
+        args: hashable,
+      });
+      return backend.addDocumentVersion({
+        ...(hashable as unknown as Omit<AddDocumentVersionArgs, 'sessionToken'>),
+        sessionToken: args.sessionToken,
+        operationGrant,
+      });
+    },
+
+    async authorizedUpsertSection(args) {
+      const hashable = stripUndefinedAndAuthKeys(
+        args as unknown as Record<string, unknown>
+      );
+      const operationGrant = await requestOperationGrant({
+        sessionToken: args.sessionToken,
+        operation: 'adminCatalog:upsertSection',
+        args: hashable,
+      });
+      return backend.upsertSection({
+        ...(hashable as unknown as Omit<UpsertSectionArgs, 'sessionToken'>),
+        sessionToken: args.sessionToken,
         operationGrant,
       });
     },
@@ -437,6 +577,131 @@ export function createDeviceAuthService(params: {
         operationGrant,
         documentId,
         versionId,
+      });
+    },
+
+    async authorizedGenerateAuthorPortraitUploadUrl({
+      sessionToken,
+      mimeType,
+      sizeBytes,
+    }) {
+      const args: Record<string, unknown> = { mimeType };
+      if (typeof sizeBytes === 'number' && Number.isFinite(sizeBytes)) {
+        args.sizeBytes = sizeBytes;
+      }
+      const operationGrant = await requestOperationGrant({
+        sessionToken,
+        operation: 'adminCatalog:generateAuthorPortraitUploadUrl',
+        args,
+      });
+      return backend.generateAuthorPortraitUploadUrl({
+        sessionToken,
+        operationGrant,
+        mimeType,
+        ...(typeof sizeBytes === 'number' && Number.isFinite(sizeBytes)
+          ? { sizeBytes }
+          : {}),
+      });
+    },
+
+    async authorizedUpsertAuthorPortrait(args) {
+      const hashable = stripUndefinedAndAuthKeys(
+        args as unknown as Record<string, unknown>
+      );
+      const operationGrant = await requestOperationGrant({
+        sessionToken: args.sessionToken,
+        operation: 'adminCatalog:upsertAuthorPortrait',
+        args: hashable,
+      });
+      return backend.upsertAuthorPortrait({
+        ...(hashable as unknown as Omit<UpsertAuthorPortraitArgs, 'sessionToken'>),
+        sessionToken: args.sessionToken,
+        operationGrant,
+      });
+    },
+
+    async authorizedRemoveAuthorPortrait({ sessionToken, speakerId }) {
+      const operationGrant = await requestOperationGrant({
+        sessionToken,
+        operation: 'adminCatalog:removeAuthorPortrait',
+        args: { speakerId },
+      });
+      return backend.removeAuthorPortrait({
+        sessionToken,
+        operationGrant,
+        speakerId,
+      });
+    },
+
+    async authorizedAddHomeHighlight({
+      sessionToken,
+      targetType,
+      documentId,
+      newsId,
+      setAsFeatured,
+    }) {
+      const hashable: Record<string, unknown> = { targetType };
+      if (documentId) hashable.documentId = documentId;
+      if (newsId) hashable.newsId = newsId;
+      if (typeof setAsFeatured === 'boolean') {
+        hashable.setAsFeatured = setAsFeatured;
+      }
+      const operationGrant = await requestOperationGrant({
+        sessionToken,
+        operation: 'adminHomeHighlights:addHomeHighlight',
+        args: hashable,
+      });
+      return backend.addHomeHighlight({
+        sessionToken,
+        operationGrant,
+        targetType,
+        ...(documentId ? { documentId } : {}),
+        ...(newsId ? { newsId } : {}),
+        ...(typeof setAsFeatured === 'boolean' ? { setAsFeatured } : {}),
+      });
+    },
+
+    async authorizedReorderHomeHighlights({ sessionToken, orderedIds }) {
+      const operationGrant = await requestOperationGrant({
+        sessionToken,
+        operation: 'adminHomeHighlights:reorderHomeHighlights',
+        args: { orderedIds },
+      });
+      return backend.reorderHomeHighlights({
+        sessionToken,
+        operationGrant,
+        orderedIds,
+      });
+    },
+
+    async authorizedSetFeaturedHomeHighlight({
+      sessionToken,
+      highlightId,
+      isFeatured,
+    }) {
+      const operationGrant = await requestOperationGrant({
+        sessionToken,
+        operation: 'adminHomeHighlights:setFeaturedHomeHighlight',
+        args: { highlightId, isFeatured },
+      });
+      return backend.setFeaturedHomeHighlight({
+        sessionToken,
+        operationGrant,
+        highlightId,
+        isFeatured,
+      });
+    },
+
+    async authorizedRemoveHomeHighlight({ sessionToken, highlightId }) {
+      const operationGrant = await requestOperationGrant({
+        sessionToken,
+        operation: 'adminHomeHighlights:removeHomeHighlight',
+        args: { highlightId },
+      });
+      return backend.removeHomeHighlight({
+        sessionToken,
+        operationGrant,
+        highlightId,
       });
     },
 
@@ -478,13 +743,14 @@ export function createDeviceAuthService(params: {
           `El cliente no tiene configurada la mutación ${operation}.`
         );
       }
+      const cleanArgs = stripUndefinedAndAuthKeys(args);
       const operationGrant = await requestOperationGrant({
         sessionToken,
         operation,
-        args,
+        args: cleanArgs,
       });
       return backend.invokeHomeHighlightMutation<TResult>(operation, {
-        ...args,
+        ...cleanArgs,
         sessionToken,
         operationGrant,
       });
@@ -508,7 +774,6 @@ export function createDeviceAuthService(params: {
       const cleanNewCredential =
         newCredentialType === 'pin' ? newCredential.trim() : newCredential;
 
-      // Regla exacta del backend: argsHash de updateCredential cubre solo { currentCredentialType, newCredentialType }
       const operationGrant = await requestOperationGrant({
         sessionToken,
         operation: 'adminAuth:updateCredential',

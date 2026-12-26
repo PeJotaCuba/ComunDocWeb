@@ -291,7 +291,7 @@ export function SecurityView({
       noValidate
     >
       <div className="space-y-1">
-        <h2 className="text-base font-semibold text-[#17202E]">
+        <h2 className="font-editorial text-base font-bold text-[#17202E]">
           {session.passwordConfigured
             ? 'Cambiar contraseña fuerte'
             : 'Añadir contraseña fuerte'}
@@ -445,13 +445,15 @@ export function SecurityView({
 
   return (
     <div className="space-y-6">
-      <div className="border-b border-[#E0DBD0] pb-4">
-        <h1 className="text-2xl font-semibold tracking-tight text-[#17202E]">
-          Seguridad
+      <div className="border-b border-[#E2DDD2] pb-4">
+        <p className="text-xs font-semibold tracking-wide text-[#0C3168]">
+          Cuenta y dispositivos · DeviceAuth
+        </p>
+        <h1 className="font-editorial mt-1 text-2xl font-bold tracking-tight text-[#17202E]">
+          Seguridad y navegadores autorizados
         </h1>
-        <p className="mt-1 text-sm text-[#525E70]">
-          Administra el PIN y la contraseña fuerte de la cuenta. Todas las
-          operaciones requieren firma criptográfica del navegador vinculado.
+        <p className="mt-1 text-sm text-[#4C586A]">
+          Gestiona el límite de hasta 3 navegadores activos, revoca accesos y actualiza el PIN o la contraseña fuerte con firma criptográfica.
         </p>
       </div>
 
@@ -519,13 +521,13 @@ export function SecurityView({
         </div>
       )}
 
-      <section className="space-y-5 border border-[#E0DBD0] bg-white p-6">
-        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#E0DBD0] pb-4">
+      <section className="space-y-5 border border-[#E2DDD2] bg-white p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#E2DDD2] pb-4">
           <div className="space-y-1">
-            <h2 className="text-base font-semibold text-[#17202E]">
+            <h2 className="font-editorial text-lg font-bold text-[#17202E]">
               Navegadores autorizados y límite de acceso
             </h2>
-            <p className="text-xs leading-relaxed text-[#525E70]">
+            <p className="text-xs leading-relaxed text-[#4C586A]">
               El administrador decide cuántos navegadores pueden usar esta cuenta
               simultáneamente (1, 2 o máximo 3) y cuáles conservar o revocar.
             </p>
@@ -813,9 +815,9 @@ export function SecurityView({
       </section>
 
       {pwaInstall && (
-        <section className="flex flex-wrap items-center justify-between gap-4 border border-[#E0DBD0] bg-white p-6">
+        <section className="flex flex-wrap items-center justify-between gap-4 border border-[#E2DDD2] bg-white p-6">
           <div className="max-w-2xl space-y-1">
-            <h2 className="text-base font-semibold text-[#17202E]">
+            <h2 className="font-editorial text-base font-bold text-[#17202E]">
               Aplicación instalable (PWA)
             </h2>
             <p className="text-xs leading-relaxed text-[#525E70]">
@@ -861,7 +863,7 @@ export function SecurityView({
           noValidate
         >
           <div className="space-y-1">
-            <h2 className="text-base font-semibold text-[#17202E]">
+            <h2 className="font-editorial text-base font-bold text-[#17202E]">
               {session.pinConfigured ? 'Cambiar PIN' : 'Configurar PIN'}
             </h2>
             <p className="text-xs leading-relaxed text-[#525E70]">

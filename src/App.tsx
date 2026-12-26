@@ -2,16 +2,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CONVEX_DEPLOYMENT_URL,
   LIMITS,
+  type AdminHomeHighlightItem,
   type AdminSession,
+  type AuthorPortraitSummary,
+  type AuthorSpeakerId,
   type AuthorizedDevicesListResult,
+  type AvailableHomeHighlightCandidates,
   type CatalogDocument,
   type CategoryItem,
   type ConcreteCredentialType,
   type CredentialType,
   type DeviceLimitValue,
+  type DocumentSectionInput,
   type DocumentStatus,
   type DocumentVersion,
   type EditableDocumentMetadata,
+  type HomeHighlightTargetType,
   type KnownCategorySlug,
   type ManifestEntry,
   type QueueItem,
@@ -31,7 +37,9 @@ import {
   buildInitialMetadata,
   decodeUtf8Strict,
   parseDocumentText,
+  recalculateParsedSections,
 } from './lib/documentParser.ts';
+import type { StructuralProfile } from './lib/editorialClassifier.ts';
 import {
   applyManifestToMetadata,
   findManifestMatch,
@@ -39,8 +47,10 @@ import {
 } from './lib/manifest.ts';
 import { sha256FromBytes, sha256FromText } from './lib/sha256.ts';
 import {
+  buildUpdateDocumentPayload,
   getDocumentId,
   getVersionId,
+  isItemEligibleForPublish,
   isItemEligibleForSelection,
   validateMetadataAndParse,
 } from './lib/validation.ts';
@@ -48,12 +58,21 @@ import {
   processPublishForItem,
   processSaveDraftForItem,
 } from './lib/publishWorkflow.ts';
-import { AppHeader, type AppTab } from './components/AppHeader.tsx';
+import {
+  AdminShell,
+  type AppSection,
+  type LibraryDestinationNavItem,
+} from './components/AdminShell.tsx';
+import { AdminHomeView } from './components/AdminHomeView.tsx';
 import { CoverScreen } from './components/CoverScreen.tsx';
 import { LoginView } from './components/LoginView.tsx';
 import { SecurityView } from './components/SecurityView.tsx';
-import { UploadWorkspace } from './components/UploadWorkspace.tsx';
+import {
+  UploadWorkspace,
+  type ImportWizardStep,
+} from './components/UploadWorkspace.tsx';
 import { CatalogView } from './components/CatalogView.tsx';
+import { HomeHighlightsView } from './components/HomeHighlightsView.tsx';
 import { ConfirmModal } from './components/ConfirmModal.tsx';
 import {
   MissingCategoriesModal,
@@ -74,7 +93,38 @@ type PendingConfirmAction =
       document: CatalogDocument;
       version: DocumentVersion;
     }
+  | {
+      type: 'change_document_status';
+      document: CatalogDocument;
+      nextStatus: DocumentStatus;
+      isInHighlights: boolean;
+    }
   | null;
+
+const SIDEBAR_DESTINATIONS: readonly {
+  slug: KnownCategorySlug;
+  label: string;
+  shortLabel: string;
+}[] = [
+  { slug: 'partido', label: 'Partido', shortLabel: 'Partido' },
+  {
+    slug: 'congresos_y_plenos',
+    label: 'Congresos y Plenos',
+    shortLabel: 'Congresos y Plenos',
+  },
+  { slug: 'discursos', label: 'Discursos', shortLabel: 'Discursos' },
+  { slug: 'legislacion', label: 'Legislación', shortLabel: 'Legislación' },
+  {
+    slug: 'transformaciones_economicas_sociales',
+    label: 'Transformaciones Económicas y Sociales',
+    shortLabel: 'Transformaciones (23 ejes)',
+  },
+  {
+    slug: 'materiales_de_estudio',
+    label: 'Materiales de Estudio',
+    shortLabel: 'Materiales de Estudio',
+  },
+];
 
 function createLocalId(): string {
   if (globalThis.crypto?.randomUUID) {
@@ -122,8 +172,8 @@ export default function App() {
   const [devicesLoading, setDevicesLoading] = useState(false);
   const [devicesError, setDevicesError] = useState<string | undefined>();
 
-  // Navegación
-  const [activeTab, setActiveTab] = useState<AppTab>('upload');
+  // Navegación principal (Inicio del panel inmediatamente tras iniciar sesión)
+  const [activeSection, setActiveSection] = useState<AppSection>('dashboard');
 
   // Datos remotos
   const [categories, setCategories] = useState<CategoryItem[]>([]);
@@ -152,8 +202,25 @@ export default function App() {
   const [sectionsLoading, setSectionsLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | undefined>();
 
-  // Cola de carga local
+  // Retratos por orador (Discursos)
+  const [authorPortraits, setAuthorPortraits] = useState<AuthorPortraitSummary[]>([]);
+  const [portraitsLoading, setPortraitsLoading] = useState(false);
+  const [portraitsError, setPortraitsError] = useState<string | undefined>();
+
+  // Novedades de Inicio
+  const [homeHighlights, setHomeHighlights] = useState<AdminHomeHighlightItem[]>([]);
+  const [homeCandidates, setHomeCandidates] =
+    useState<AvailableHomeHighlightCandidates>({ documents: [], news: [] });
+  const [highlightsLoading, setHighlightsLoading] = useState(false);
+  const [highlightsError, setHighlightsError] = useState<string | undefined>();
+
+  // Cola de carga local y estado persistente del flujo guiado
   const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [uploadActiveItemId, setUploadActiveItemId] = useState<string | null>(
+    null
+  );
+  const [uploadActiveStep, setUploadActiveStep] =
+    useState<ImportWizardStep>('upload');
   const [manifestFileName, setManifestFileName] = useState<string | undefined>();
   const [manifestEntries, setManifestEntries] = useState<ManifestEntry[]>([]);
   const [manifestError, setManifestError] = useState<string | undefined>();
@@ -221,13 +288,24 @@ export default function App() {
     setSelectedVersionId(null);
     setVersionSections([]);
     setDetailError(undefined);
+    setAuthorPortraits([]);
+    setPortraitsLoading(false);
+    setPortraitsError(undefined);
+    setHomeHighlights([]);
+    setHomeCandidates({ documents: [], news: [] });
+    setHighlightsLoading(false);
+    setHighlightsError(undefined);
     setQueue([]);
+    setUploadActiveItemId(null);
+    setUploadActiveStep('upload');
     setManifestFileName(undefined);
     setManifestEntries([]);
     setManifestError(undefined);
     setPendingConfirm(null);
     setBannerMessage(null);
-    setActiveTab('upload');
+    setStatusFilter('');
+    setCategoryFilter('');
+    setActiveSection('dashboard');
     setAuthNotice(notice);
     setAccessRevealed(false);
   }, []);
@@ -366,18 +444,15 @@ export default function App() {
     }
   }, [categories, deviceAuth, loadCategories]);
 
+  // Carga el catálogo completo para mantener contadores reales en Inicio del panel y Barra lateral;
+  // el filtrado por destino y estado se aplica de forma instantánea en Biblioteca.
   const loadDocuments = useCallback(
-    async (
-      sessionToken: string,
-      opts?: { status?: '' | DocumentStatus; category?: string }
-    ) => {
+    async (sessionToken: string) => {
       setDocsLoading(true);
       setDocsError(undefined);
       try {
         const list = await client.listDocuments({
           sessionToken,
-          statusFilter: (opts?.status ?? statusFilter) || undefined,
-          categorySlug: (opts?.category ?? categoryFilter) || undefined,
         });
         setDocuments(list);
       } catch (err) {
@@ -388,7 +463,7 @@ export default function App() {
         setDocsLoading(false);
       }
     },
-    [client, statusFilter, categoryFilter]
+    [client]
   );
 
   const loadAuthorizedDevices = useCallback(
@@ -409,12 +484,61 @@ export default function App() {
     [client]
   );
 
+  const loadAuthorPortraits = useCallback(
+    async (sessionToken: string) => {
+      setPortraitsLoading(true);
+      setPortraitsError(undefined);
+      try {
+        const list = await client.listAuthorPortraits({ sessionToken });
+        setAuthorPortraits(list);
+      } catch (err) {
+        setPortraitsError(
+          `No se pudieron cargar los retratos de oradores: ${extractConvexErrorMessage(err)}`
+        );
+      } finally {
+        setPortraitsLoading(false);
+      }
+    },
+    [client]
+  );
+
+  const loadHomeHighlightsData = useCallback(
+    async (sessionToken: string) => {
+      setHighlightsLoading(true);
+      setHighlightsError(undefined);
+      try {
+        const [items, candidates] = await Promise.all([
+          client.listHomeHighlights({ sessionToken }),
+          client.listAvailableHomeHighlightCandidates({ sessionToken }),
+        ]);
+        setHomeHighlights(items);
+        setHomeCandidates(candidates);
+      } catch (err) {
+        setHighlightsError(
+          `No se pudieron cargar las Novedades de Inicio: ${extractConvexErrorMessage(err)}`
+        );
+      } finally {
+        setHighlightsLoading(false);
+      }
+    },
+    [client]
+  );
+
   useEffect(() => {
     if (!session || session.mustChangePassword) return;
     void loadCategories(session.sessionToken);
     void loadDocuments(session.sessionToken);
     void loadAuthorizedDevices(session.sessionToken);
-  }, [session, loadCategories, loadDocuments, loadAuthorizedDevices]);
+    void loadAuthorPortraits(session.sessionToken);
+    void loadHomeHighlightsData(session.sessionToken);
+  }, [
+    session,
+    loadCategories,
+    loadDocuments,
+    loadAuthorizedDevices,
+    loadAuthorPortraits,
+    loadHomeHighlightsData,
+  ]);
 
   const handleSignInDevice = async (params: {
     username: string;
@@ -705,6 +829,9 @@ export default function App() {
       }));
 
       setQueue((prev) => [...prev, ...newItems]);
+      if (newItems.length > 0) {
+        setUploadActiveItemId((cur) => cur ?? newItems[0].localId);
+      }
 
       for (const item of newItems) {
         const file = item.file!;
@@ -900,6 +1027,12 @@ export default function App() {
           ...q,
           metadata,
           metadataSource: 'manual',
+          structuralReviewConfirmed:
+            patch.categorySlug !== undefined ||
+            patch.documentType !== undefined ||
+            patch.tagsText !== undefined
+              ? false
+              : q.structuralReviewConfirmed,
           validationErrors: check.errors,
           validationWarnings: check.warnings,
           selected: check.errors.length > 0 ? false : q.selected,
@@ -908,6 +1041,153 @@ export default function App() {
       })
     );
   };
+
+  const handleUpdateQueueSections = useCallback(
+    (localId: string, nextSections: DocumentSectionInput[]) => {
+      const target = queue.find((q) => q.localId === localId);
+      if (!target || !target.parseResult) return;
+
+      const recalc = recalculateParsedSections(
+        nextSections,
+        target.parseResult.structuralProfile ?? 'generic'
+      );
+      const updatedParse = {
+        ...target.parseResult,
+        sections: recalc.sections,
+        issues: recalc.issues,
+        normalizedContent: recalc.normalizedContent,
+        totalBytes: recalc.totalBytes,
+      };
+      const check = validateMetadataAndParse(
+        {
+          metadata: target.metadata,
+          parseResult: updatedParse,
+          fileSizeBytes: target.fileSizeBytes,
+        },
+        allowedCategorySlugs,
+        LIMITS
+      );
+
+      setQueue((prev) =>
+        prev.map((q) => {
+          if (q.localId !== localId) return q;
+          const nextStatus =
+            check.errors.length > 0
+              ? 'invalido'
+              : q.operationStatus === 'borrador_guardado' ||
+                  q.operationStatus === 'publicado'
+                ? q.operationStatus
+                : 'listo';
+          return {
+            ...q,
+            parseResult: updatedParse,
+            structuralReviewConfirmed: false,
+            validationErrors: check.errors,
+            validationWarnings: check.warnings,
+            selected: check.errors.length > 0 ? false : q.selected,
+            operationStatus: nextStatus,
+          };
+        })
+      );
+
+      void (async () => {
+        try {
+          const contentSha256 = await sha256FromText(
+            updatedParse.normalizedContent
+          );
+          setQueue((prev) =>
+            prev.map((q) =>
+              q.localId === localId ? { ...q, contentSha256 } : q
+            )
+          );
+          void runDuplicateCheckForItem(localId, {
+            sourceFileSha256: target.sourceFileSha256,
+            contentSha256,
+          });
+        } catch {
+          // Si falla el hash local, el recálculo de secciones ya quedó reflejado.
+        }
+      })();
+    },
+    [queue, allowedCategorySlugs, runDuplicateCheckForItem]
+  );
+
+  const handleReparseWithProfile = useCallback(
+    (localId: string, profile: StructuralProfile) => {
+      const target = queue.find((q) => q.localId === localId);
+      if (!target || !target.rawBytes) return;
+
+      try {
+        const rawText = decodeUtf8Strict(target.rawBytes);
+        const nextParse = parseDocumentText(rawText, target.fileName, {
+          forcedProfile: profile,
+        });
+        const check = validateMetadataAndParse(
+          {
+            metadata: target.metadata,
+            parseResult: nextParse,
+            fileSizeBytes: target.fileSizeBytes,
+          },
+          allowedCategorySlugs,
+          LIMITS
+        );
+
+        setQueue((prev) =>
+          prev.map((q) => {
+            if (q.localId !== localId) return q;
+            const nextStatus =
+              check.errors.length > 0
+                ? 'invalido'
+                : q.operationStatus === 'borrador_guardado' ||
+                    q.operationStatus === 'publicado'
+                  ? q.operationStatus
+                  : 'listo';
+            return {
+              ...q,
+              parseResult: nextParse,
+              structuralReviewConfirmed: false,
+              validationErrors: check.errors,
+              validationWarnings: check.warnings,
+              selected: check.errors.length > 0 ? false : q.selected,
+              operationStatus: nextStatus,
+            };
+          })
+        );
+
+        void (async () => {
+          const contentSha256 = await sha256FromText(nextParse.normalizedContent);
+          setQueue((prev) =>
+            prev.map((q) =>
+              q.localId === localId ? { ...q, contentSha256 } : q
+            )
+          );
+          void runDuplicateCheckForItem(localId, {
+            sourceFileSha256: target.sourceFileSha256,
+            contentSha256,
+          });
+        })();
+      } catch (err) {
+        setBannerMessage({
+          tone: 'error',
+          text: `No se pudo reconstruir el documento: ${extractConvexErrorMessage(err)}`,
+        });
+      }
+    },
+    [queue, allowedCategorySlugs, runDuplicateCheckForItem]
+  );
+
+  const handleToggleStructuralReview = useCallback(
+    (localId: string, confirmed: boolean) => {
+      setQueue((prev) =>
+        prev.map((q) =>
+          q.localId === localId
+            ? { ...q, structuralReviewConfirmed: confirmed }
+            : q
+        )
+      );
+    },
+    []
+  );
 
   useEffect(() => {
     if (categories.length === 0) return;
@@ -967,7 +1247,16 @@ export default function App() {
   };
 
   const handleRemoveItem = (localId: string) => {
-    setQueue((prev) => prev.filter((q) => q.localId !== localId));
+    setQueue((prev) => {
+      const next = prev.filter((q) => q.localId !== localId);
+      if (uploadActiveItemId === localId) {
+        setUploadActiveItemId(next[0]?.localId ?? null);
+      }
+      if (next.length === 0) {
+        setUploadActiveStep('upload');
+      }
+      return next;
+    });
   };
 
   const handleRecheckDuplicate = (localId: string) => {
@@ -993,7 +1282,14 @@ export default function App() {
 
     for (const id of itemIds) {
       const item = queue.find((q) => q.localId === id);
-      if (!item || !isItemEligibleForSelection(item)) continue;
+      if (
+        !item ||
+        (mode === 'publish'
+          ? !isItemEligibleForPublish(item)
+          : !isItemEligibleForSelection(item))
+      ) {
+        continue;
+      }
 
       const onProgress = (update: {
         operationStatus: QueueItem['operationStatus'];
@@ -1150,13 +1446,250 @@ export default function App() {
     }
   };
 
-  const handleOpenExistingDocument = (documentId: string) => {
-    setActiveTab('catalog');
+  const handleOpenExistingDocument = (
+    documentId: string,
+    targetCategorySlug?: string
+  ) => {
+    setActiveSection('catalog');
+    setStatusFilter('');
+    setCategoryFilter(targetCategorySlug ?? '');
     if (session) {
-      void loadDocuments(session.sessionToken, { status: '', category: '' });
-      setStatusFilter('');
-      setCategoryFilter('');
+      void loadDocuments(session.sessionToken);
       void loadDocumentDetail(documentId);
+    }
+  };
+
+  const handleUpdateDocumentMetadata = async (params: {
+    documentId: string;
+    metadata: EditableDocumentMetadata;
+    status: DocumentStatus;
+  }) => {
+    const token = sessionRef.current?.sessionToken;
+    if (!token) return;
+    try {
+      const payload = buildUpdateDocumentPayload({
+        sessionToken: token,
+        documentId: params.documentId,
+        metadata: params.metadata,
+        status: params.status,
+      });
+      await deviceAuth.authorizedUpdateDocument(payload);
+      await Promise.all([
+        loadDocuments(token),
+        loadDocumentDetail(params.documentId, selectedVersionId || undefined),
+        ...(homeHighlights.length > 0 ? [loadHomeHighlightsData(token)] : []),
+      ]);
+      setBannerMessage({
+        tone: 'ok',
+        text: `Metadatos de "${params.metadata.title.trim()}" actualizados sin duplicar el documento.`,
+      });
+    } catch (err) {
+      throw new Error(extractConvexErrorMessage(err));
+    }
+  };
+
+  const handleSetDocumentStatus = async (
+    documentId: string,
+    status: DocumentStatus
+  ) => {
+    const token = sessionRef.current?.sessionToken;
+    if (!token) return;
+    try {
+      await deviceAuth.authorizedSetDocumentStatus({
+        sessionToken: token,
+        documentId,
+        status,
+      });
+      await Promise.all([
+        loadDocuments(token),
+        loadDocumentDetail(documentId, selectedVersionId || undefined),
+        ...(homeHighlights.length > 0 ? [loadHomeHighlightsData(token)] : []),
+      ]);
+      setBannerMessage({
+        tone: 'ok',
+        text: `Estado del documento actualizado a "${status}".`,
+      });
+    } catch (err) {
+      throw new Error(extractConvexErrorMessage(err));
+    }
+  };
+
+  const handleSaveNewVersionDraft = async (params: {
+    documentId: string;
+    versionLabel: string;
+    effectiveDate: string;
+    changeNote?: string;
+    sourceReference?: string;
+    sections: DocumentSectionInput[];
+    onProgress?: (label: string) => void;
+  }) => {
+    const token = sessionRef.current?.sessionToken;
+    if (!token) return;
+    try {
+      params.onProgress?.('Creando nueva versión borrador...');
+      const created = await deviceAuth.authorizedAddDocumentVersion({
+        sessionToken: token,
+        documentId: params.documentId,
+        versionLabel: params.versionLabel.trim(),
+        effectiveDate: params.effectiveDate.trim(),
+        changeNote: params.changeNote?.trim() || undefined,
+        sourceReference: params.sourceReference?.trim() || undefined,
+        status: 'borrador',
+        setAsCurrent: false,
+      });
+
+      const total = params.sections.length;
+      for (let i = 0; i < total; i += 1) {
+        const sec = params.sections[i];
+        params.onProgress?.(`Guardando sección ${i + 1} de ${total}...`);
+        await deviceAuth.authorizedUpsertSection({
+          sessionToken: token,
+          documentId: params.documentId,
+          versionId: created.versionId,
+          orderIndex: i,
+          heading: sec.heading,
+          body: sec.body,
+          pageReference: sec.pageReference?.trim() || undefined,
+          hierarchyLevel: sec.hierarchyLevel,
+        });
+      }
+
+      await Promise.all([
+        loadDocuments(token),
+        loadDocumentDetail(params.documentId, created.versionId),
+      ]);
+      setBannerMessage({
+        tone: 'ok',
+        text: `Nueva versión "${params.versionLabel.trim()}" guardada como borrador (${total} secciones). La versión publicada vigente no fue alterada.`,
+      });
+    } catch (err) {
+      throw new Error(extractConvexErrorMessage(err));
+    }
+  };
+
+  const handleUploadAuthorPortrait = async (params: {
+    speakerId: AuthorSpeakerId;
+    file: File;
+    imageAlt?: string;
+    imageCredit?: string;
+  }) => {
+    const token = sessionRef.current?.sessionToken;
+    if (!token) return;
+    try {
+      const uploadUrl =
+        await deviceAuth.authorizedGenerateAuthorPortraitUploadUrl({
+          sessionToken: token,
+          mimeType: params.file.type,
+          sizeBytes: params.file.size,
+        });
+      const bytes = new Uint8Array(await params.file.arrayBuffer());
+      const storageId = await client.uploadBinaryFile(
+        uploadUrl,
+        bytes,
+        params.file.type
+      );
+      await deviceAuth.authorizedUpsertAuthorPortrait({
+        sessionToken: token,
+        speakerId: params.speakerId,
+        imageStorageId: storageId,
+        imageAlt: params.imageAlt?.trim() || undefined,
+        imageCredit: params.imageCredit?.trim() || undefined,
+        mimeType: params.file.type,
+        sizeBytes: params.file.size,
+      });
+      await loadAuthorPortraits(token);
+      setBannerMessage({
+        tone: 'ok',
+        text: 'Retrato del orador actualizado correctamente.',
+      });
+    } catch (err) {
+      throw new Error(extractConvexErrorMessage(err));
+    }
+  };
+
+  const handleRemoveAuthorPortrait = async (speakerId: AuthorSpeakerId) => {
+    const token = sessionRef.current?.sessionToken;
+    if (!token) return;
+    try {
+      await deviceAuth.authorizedRemoveAuthorPortrait({
+        sessionToken: token,
+        speakerId,
+      });
+      await loadAuthorPortraits(token);
+      setBannerMessage({
+        tone: 'ok',
+        text: 'Retrato del orador eliminado correctamente.',
+      });
+    } catch (err) {
+      throw new Error(extractConvexErrorMessage(err));
+    }
+  };
+
+  const handleAddHomeHighlight = async (params: {
+    targetType: HomeHighlightTargetType;
+    targetId: string;
+    setAsFeatured?: boolean;
+  }) => {
+    const token = sessionRef.current?.sessionToken;
+    if (!token) return;
+    try {
+      await deviceAuth.authorizedAddHomeHighlight({
+        sessionToken: token,
+        targetType: params.targetType,
+        documentId:
+          params.targetType === 'document' ? params.targetId : undefined,
+        newsId: params.targetType === 'news' ? params.targetId : undefined,
+        setAsFeatured: params.setAsFeatured,
+      });
+      await loadHomeHighlightsData(token);
+    } catch (err) {
+      throw new Error(extractConvexErrorMessage(err));
+    }
+  };
+
+  const handleReorderHomeHighlights = async (orderedIds: string[]) => {
+    const token = sessionRef.current?.sessionToken;
+    if (!token) return;
+    try {
+      await deviceAuth.authorizedReorderHomeHighlights({
+        sessionToken: token,
+        orderedIds,
+      });
+      await loadHomeHighlightsData(token);
+    } catch (err) {
+      throw new Error(extractConvexErrorMessage(err));
+    }
+  };
+
+  const handleToggleFeaturedHighlight = async (
+    highlightId: string,
+    isFeatured: boolean
+  ) => {
+    const token = sessionRef.current?.sessionToken;
+    if (!token) return;
+    try {
+      await deviceAuth.authorizedSetFeaturedHomeHighlight({
+        sessionToken: token,
+        highlightId,
+        isFeatured,
+      });
+      await loadHomeHighlightsData(token);
+    } catch (err) {
+      throw new Error(extractConvexErrorMessage(err));
+    }
+  };
+
+  const handleRemoveHomeHighlight = async (highlightId: string) => {
+    const token = sessionRef.current?.sessionToken;
+    if (!token) return;
+    try {
+      await deviceAuth.authorizedRemoveHomeHighlight({
+        sessionToken: token,
+        highlightId,
+      });
+      await loadHomeHighlightsData(token);
+    } catch (err) {
+      throw new Error(extractConvexErrorMessage(err));
     }
   };
 
@@ -1191,11 +1724,19 @@ export default function App() {
         await Promise.all([
           loadDocuments(session.sessionToken),
           loadDocumentDetail(docId, verId),
+          loadHomeHighlightsData(session.sessionToken),
         ]);
         setBannerMessage({
           tone: 'ok',
           text: `Versión "${action.version.versionLabel || verId}" de "${action.document.title}" publicada y verificada.`,
         });
+        return;
+      }
+
+      if (action.type === 'change_document_status') {
+        const docId = getDocumentId(action.document);
+        await handleSetDocumentStatus(docId, action.nextStatus);
+        await loadHomeHighlightsData(session.sessionToken);
       }
     } catch (err) {
       setBannerMessage({
@@ -1246,6 +1787,21 @@ export default function App() {
   const selectedValidQueueItems = queue.filter(
     (q) => isItemEligibleForSelection(q) && q.selected
   );
+  const selectedPublishableQueueItems = queue.filter(
+    (q) => isItemEligibleForPublish(q) && q.selected
+  );
+
+  const libraryDestinationNavItems: LibraryDestinationNavItem[] =
+    SIDEBAR_DESTINATIONS.map((dest) => ({
+      slug: dest.slug,
+      label: dest.label,
+      shortLabel: dest.shortLabel,
+      count: documents.filter((d) => d.categorySlug === dest.slug).length,
+    }));
+
+  const visibleHighlightsCount = homeHighlights.filter(
+    (h) => h.isVisibleOnHome
+  ).length;
 
   const confirmModalCopy = (() => {
     if (!pendingConfirm) return null;
@@ -1285,6 +1841,36 @@ export default function App() {
         tone: 'danger' as const,
       };
     }
+    if (pendingConfirm.type === 'change_document_status') {
+      const { document: doc, nextStatus, isInHighlights } = pendingConfirm;
+      if (nextStatus === 'publicado') {
+        return {
+          title: 'Confirmar publicación de documento',
+          description: `El documento "${doc.title}" pasará a estado publicado y quedará visible en ComunDoc Android.`,
+          items: [doc.title],
+          warningNote:
+            'Asegúrate de haber revisado sus metadatos y su versión activa antes de publicar.',
+          confirmLabel: 'Confirmar publicación',
+          tone: 'primary' as const,
+        };
+      }
+      const actionVerb =
+        nextStatus === 'borrador' ? 'despublicar a borrador' : 'archivar';
+      return {
+        title:
+          nextStatus === 'borrador'
+            ? 'Confirmar paso a borrador'
+            : 'Confirmar archivado de documento',
+        description: `Vas a ${actionVerb} el documento "${doc.title}". Dejará de distribuirse en la sincronización pública de ComunDoc Android.`,
+        items: [doc.title],
+        warningNote: isInHighlights
+          ? 'Atención: este documento figura actualmente en Novedades de Inicio. Si lo retiras de publicación, ComunDoc Android lo ocultará automáticamente del bloque Novedades.'
+          : 'El contenido y sus versiones se conservan íntegros en Convex; podrás volver a publicarlo cuando lo necesites.',
+        confirmLabel:
+          nextStatus === 'borrador' ? 'Pasar a borrador' : 'Archivar documento',
+        tone: 'danger' as const,
+      };
+    }
     return {
       title: 'Confirmar publicación de borrador',
       description: `Se firmará y publicará la versión "${pendingConfirm.version.versionLabel || getVersionId(pendingConfirm.version)}" del documento "${pendingConfirm.document.title}".`,
@@ -1298,84 +1884,110 @@ export default function App() {
     };
   })();
 
+  const handleSelectSection = (section: AppSection) => {
+    setActiveSection(section);
+    if (!session) return;
+    if (section === 'dashboard') {
+      void loadDocuments(session.sessionToken);
+      void loadHomeHighlightsData(session.sessionToken);
+      void loadAuthorizedDevices(session.sessionToken);
+    } else if (section === 'catalog') {
+      void loadDocuments(session.sessionToken);
+      void loadAuthorPortraits(session.sessionToken);
+    } else if (section === 'highlights') {
+      void loadHomeHighlightsData(session.sessionToken);
+    } else if (section === 'security') {
+      void loadAuthorizedDevices(session.sessionToken);
+    }
+  };
+
+  const handleSelectLibraryDestination = (
+    slug: string,
+    nextStatus: '' | DocumentStatus = ''
+  ) => {
+    setCategoryFilter(slug);
+    setStatusFilter(nextStatus);
+    setActiveSection('catalog');
+    if (session) {
+      void loadDocuments(session.sessionToken);
+      if (slug === 'discursos') {
+        void loadAuthorPortraits(session.sessionToken);
+      }
+    }
+  };
+
+  const bannerElement = bannerMessage ? (
+    <div
+      role={bannerMessage.tone === 'error' ? 'alert' : 'status'}
+      className={`flex items-center justify-between gap-4 border px-4 py-3 text-sm ${
+        bannerMessage.tone === 'error'
+          ? 'border-[#C9363F]/30 bg-[#FCEEEF] text-[#8E1F27]'
+          : 'border-[#176A45]/25 bg-[#ECF6F0] text-[#176A45]'
+      }`}
+    >
+      <span>{bannerMessage.text}</span>
+      <button
+        type="button"
+        onClick={() => setBannerMessage(null)}
+        className="shrink-0 text-xs font-semibold underline"
+      >
+        Ocultar
+      </button>
+    </div>
+  ) : null;
+
   return (
-    <div className="flex min-h-screen flex-col bg-[#FAF8F4]">
-      <AppHeader
-        activeTab={activeTab}
-        onSelectTab={(tab) => {
-          setActiveTab(tab);
-          if (tab === 'catalog' && session) {
-            void loadDocuments(session.sessionToken);
-          } else if (tab === 'security' && session) {
-            void loadAuthorizedDevices(session.sessionToken);
-          }
-        }}
+    <>
+      <AdminShell
+        activeSection={activeSection}
+        activeLibraryCategory={categoryFilter}
+        username={session.username}
+        queueCount={queue.length}
+        visibleHighlightsCount={visibleHighlightsCount}
+        activeDevicesCount={authorizedDevices?.activeDeviceCount}
+        maxDevicesLimit={authorizedDevices?.maxActiveDevices}
+        totalDocumentsCount={documents.length}
+        libraryDestinations={libraryDestinationNavItems}
+        onSelectSection={handleSelectSection}
+        onSelectLibraryDestination={(slug) =>
+          handleSelectLibraryDestination(slug, '')
+        }
         onSignOut={() => void handleSignOut()}
-      />
-
-      <main className="mx-auto w-full max-w-[1440px] flex-1 space-y-6 px-4 py-6 sm:px-6 lg:px-8">
-        {bannerMessage && (
-          <div
-            role={bannerMessage.tone === 'error' ? 'alert' : 'status'}
-            className={`flex items-center justify-between gap-4 border px-4 py-3 text-sm ${
-              bannerMessage.tone === 'error'
-                ? 'border-[#C9363F]/30 bg-[#FCEEEF] text-[#8E1F27]'
-                : 'border-[#176A45]/25 bg-[#ECF6F0] text-[#176A45]'
-            }`}
-          >
-            <span>{bannerMessage.text}</span>
-            <button
-              type="button"
-              onClick={() => setBannerMessage(null)}
-              className="shrink-0 text-xs font-medium underline"
-            >
-              Ocultar
-            </button>
-          </div>
-        )}
-
-        {activeTab === 'upload' && (
-          <UploadWorkspace
+        banner={bannerElement}
+      >
+        {activeSection === 'dashboard' && (
+          <AdminHomeView
             username={session.username}
-            sessionExpiresAt={session.expiresAt}
             categories={categories}
             categoriesLoaded={categoriesLoaded}
-            categoriesError={categoriesError}
             missingCategoryLabels={missingCategoryLabels}
-            onRetryCategories={() => void loadCategories(session.sessionToken)}
-            onOpenInitializeCategories={handleOpenInitializeCategories}
-            onOpenChangePassword={() => setActiveTab('security')}
+            documents={documents}
+            docsLoading={docsLoading}
+            docsError={docsError}
+            portraits={authorPortraits}
+            homeHighlights={homeHighlights}
+            highlightsLoading={highlightsLoading}
+            devicesData={authorizedDevices}
             queue={queue}
-            manifestFileName={manifestFileName}
-            manifestEntries={manifestEntries}
-            manifestError={manifestError}
-            batchBusy={batchBusy}
-            onAddTextFiles={(files) => void handleAddTextFiles(files)}
-            onAttachManifestFile={(file) => void handleAttachManifestFile(file)}
-            onClearManifest={handleClearManifest}
-            onToggleItemSelection={handleToggleItemSelection}
-            onToggleSelectAllValid={handleToggleSelectAllValid}
-            onRemoveItem={handleRemoveItem}
-            onUpdateMetadata={handleUpdateMetadata}
-            onRecheckDuplicate={handleRecheckDuplicate}
-            onRequestSaveDrafts={() =>
-              setPendingConfirm({
-                type: 'save_drafts',
-                itemIds: selectedValidQueueItems.map((q) => q.localId),
-              })
+            onRefreshAll={() => {
+              void loadCategories(session.sessionToken);
+              void loadDocuments(session.sessionToken);
+              void loadAuthorPortraits(session.sessionToken);
+              void loadHomeHighlightsData(session.sessionToken);
+              void loadAuthorizedDevices(session.sessionToken);
+            }}
+            onOpenInitializeCategories={handleOpenInitializeCategories}
+            onOpenLibraryDestination={(slug, st) =>
+              handleSelectLibraryDestination(slug, st ?? '')
             }
-            onRequestPublishSelected={() =>
-              setPendingConfirm({
-                type: 'publish_queue',
-                itemIds: selectedValidQueueItems.map((q) => q.localId),
-              })
+            onOpenDocumentInLibrary={(docId, slug) =>
+              handleOpenExistingDocument(docId, slug)
             }
-            onRetryItem={(id) => void handleRetryItem(id)}
-            onOpenExistingDocument={handleOpenExistingDocument}
+            onNavigateSection={handleSelectSection}
           />
         )}
 
-        {activeTab === 'catalog' && (
+        {activeSection === 'catalog' && (
           <CatalogView
             categories={categories}
             categoriesLoaded={categoriesLoaded}
@@ -1394,14 +2006,16 @@ export default function App() {
             sections={versionSections}
             sectionsLoading={sectionsLoading}
             detailError={detailError}
-            onStatusFilterChange={(next) => {
-              setStatusFilter(next);
-              void loadDocuments(session.sessionToken, { status: next });
-            }}
-            onCategoryFilterChange={(next) => {
-              setCategoryFilter(next);
-              void loadDocuments(session.sessionToken, { category: next });
-            }}
+            portraits={authorPortraits}
+            portraitsLoading={portraitsLoading}
+            portraitsError={portraitsError}
+            onRefreshPortraits={() =>
+              void loadAuthorPortraits(session.sessionToken)
+            }
+            onUploadPortrait={handleUploadAuthorPortrait}
+            onRemovePortrait={handleRemoveAuthorPortrait}
+            onStatusFilterChange={(next) => setStatusFilter(next)}
+            onCategoryFilterChange={(next) => setCategoryFilter(next)}
             onRefresh={() => void loadDocuments(session.sessionToken)}
             onSelectDocument={(id) => {
               if (!id) {
@@ -1423,10 +2037,104 @@ export default function App() {
                 version,
               })
             }
+            onUpdateDocumentMetadata={handleUpdateDocumentMetadata}
+            onRequestSetDocumentStatus={(doc, nextStatus) => {
+              const docId = getDocumentId(doc);
+              const isInHighlights = homeHighlights.some(
+                (h) => h.targetType === 'document' && h.targetId === docId
+              );
+              setPendingConfirm({
+                type: 'change_document_status',
+                document: doc,
+                nextStatus,
+                isInHighlights,
+              });
+            }}
+            onSaveNewVersionDraft={handleSaveNewVersionDraft}
           />
         )}
 
-        {activeTab === 'security' && (
+        {activeSection === 'upload' && (
+          <UploadWorkspace
+            categories={categories}
+            categoriesLoaded={categoriesLoaded}
+            categoriesError={categoriesError}
+            missingCategoryLabels={missingCategoryLabels}
+            portraits={authorPortraits}
+            onRetryCategories={() => void loadCategories(session.sessionToken)}
+            onOpenInitializeCategories={handleOpenInitializeCategories}
+            queue={queue}
+            activeItemId={uploadActiveItemId}
+            activeStep={uploadActiveStep}
+            onSelectActiveItem={setUploadActiveItemId}
+            onSelectStep={setUploadActiveStep}
+            manifestFileName={manifestFileName}
+            manifestEntries={manifestEntries}
+            manifestError={manifestError}
+            batchBusy={batchBusy}
+            onAddTextFiles={(files) => void handleAddTextFiles(files)}
+            onAttachManifestFile={(file) => void handleAttachManifestFile(file)}
+            onClearManifest={handleClearManifest}
+            onToggleItemSelection={handleToggleItemSelection}
+            onToggleSelectAllValid={handleToggleSelectAllValid}
+            onRemoveItem={handleRemoveItem}
+            onUpdateMetadata={handleUpdateMetadata}
+            onUpdateSections={handleUpdateQueueSections}
+            onReparseWithProfile={handleReparseWithProfile}
+            onToggleStructuralReview={handleToggleStructuralReview}
+            onRecheckDuplicate={handleRecheckDuplicate}
+            onRequestSaveDrafts={(explicitIds) => {
+              const targetIds =
+                explicitIds && explicitIds.length > 0
+                  ? explicitIds
+                  : selectedValidQueueItems.map((q) => q.localId);
+              if (targetIds.length === 0) return;
+              setPendingConfirm({
+                type: 'save_drafts',
+                itemIds: targetIds,
+              });
+            }}
+            onRequestPublishSelected={(explicitIds) => {
+              const targetIds =
+                explicitIds && explicitIds.length > 0
+                  ? explicitIds.filter((id) => {
+                      const item = queue.find((q) => q.localId === id);
+                      return item ? isItemEligibleForPublish(item) : false;
+                    })
+                  : selectedPublishableQueueItems.map((q) => q.localId);
+              if (targetIds.length === 0) {
+                setBannerMessage({
+                  tone: 'error',
+                  text: 'Confirma primero las alertas estructurales pendientes antes de publicar.',
+                });
+                return;
+              }
+              setPendingConfirm({
+                type: 'publish_queue',
+                itemIds: targetIds,
+              });
+            }}
+            onRetryItem={(id) => void handleRetryItem(id)}
+            onOpenExistingDocument={(docId) => handleOpenExistingDocument(docId)}
+          />
+        )}
+
+        {activeSection === 'highlights' && (
+          <HomeHighlightsView
+            highlights={homeHighlights}
+            candidates={homeCandidates}
+            categories={categories}
+            loading={highlightsLoading}
+            error={highlightsError}
+            onRefresh={() => void loadHomeHighlightsData(session.sessionToken)}
+            onAddHighlight={handleAddHomeHighlight}
+            onReorderHighlights={handleReorderHomeHighlights}
+            onToggleFeatured={handleToggleFeaturedHighlight}
+            onRemoveHighlight={handleRemoveHomeHighlight}
+          />
+        )}
+
+        {activeSection === 'security' && (
           <SecurityView
             session={session}
             allowedOrigin={securityGate?.allowedOrigin}
@@ -1435,7 +2143,9 @@ export default function App() {
             devicesData={authorizedDevices}
             devicesLoading={devicesLoading}
             devicesError={devicesError}
-            onRefreshDevices={() => void loadAuthorizedDevices(session.sessionToken)}
+            onRefreshDevices={() =>
+              void loadAuthorizedDevices(session.sessionToken)
+            }
             onUpdateDeviceLimit={handleUpdateDeviceLimit}
             onRevokeDevice={handleRevokeDevice}
             onRenameDevice={handleRenameDevice}
@@ -1443,14 +2153,7 @@ export default function App() {
             onSignOut={() => void handleSignOut()}
           />
         )}
-      </main>
-
-      <footer className="border-t border-[#E0DBD0] bg-white px-4 py-3 text-xs text-[#6D7787] sm:px-6 lg:px-8">
-        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2">
-          <span>ComunDoc Admin</span>
-          <span className="font-mono">{CONVEX_DEPLOYMENT_URL}</span>
-        </div>
-      </footer>
+      </AdminShell>
 
       {confirmModalCopy && (
         <ConfirmModal
@@ -1481,6 +2184,6 @@ export default function App() {
           if (!catInitBusy) setCatModalOpen(false);
         }}
       />
-    </div>
+    </>
   );
 }

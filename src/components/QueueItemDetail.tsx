@@ -1,76 +1,117 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
   CheckCircle2,
   ExternalLink,
   RefreshCw,
-  X,
 } from 'lucide-react';
 import {
   LIMITS,
+  type AuthorPortraitSummary,
   type CategoryItem,
+  type DocumentSectionInput,
   type EditableDocumentMetadata,
-  type HierarchyLevel,
   type QueueItem,
 } from '../types/comundoc.ts';
-import { formatBytes, statusLabel } from '../lib/validation.ts';
+import {
+  describeMobileDestination,
+  resolveStructuralProfileForMetadata,
+  type StructuralProfile,
+} from '../lib/editorialClassifier.ts';
+import {
+  formatBytes,
+  getStructuralWarningsForSections,
+  isItemEligibleForPublish,
+  isItemEligibleForSelection,
+  parseTagsText,
+  statusLabel,
+} from '../lib/validation.ts';
+import { ContextualMetadataForm } from './ContextualMetadataForm.tsx';
+import { MobileStructurePreview } from './MobileStructurePreview.tsx';
+import { SectionEditor } from './SectionEditor.tsx';
+
+export type ImportWizardStep = 'upload' | 'classify' | 'structure' | 'publish';
 
 interface QueueItemDetailProps {
   item: QueueItem;
+  activeStep: Exclude<ImportWizardStep, 'upload'>;
   categories: CategoryItem[];
-  onClose: () => void;
-  onUpdateMetadata: (localId: string, patch: Partial<EditableDocumentMetadata>) => void;
+  portraits?: AuthorPortraitSummary[];
+  batchBusy: boolean;
+  onStepChange: (step: ImportWizardStep) => void;
+  onUpdateMetadata: (
+    localId: string,
+    patch: Partial<EditableDocumentMetadata>
+  ) => void;
+  onUpdateSections: (
+    localId: string,
+    nextSections: DocumentSectionInput[]
+  ) => void;
+  onReparseWithProfile: (
+    localId: string,
+    profile: StructuralProfile
+  ) => void;
+  onToggleStructuralReview: (localId: string, confirmed: boolean) => void;
   onRecheckDuplicate: (localId: string) => void;
+  onRequestSaveSingleDraft: (localId: string) => void;
+  onRequestPublishSingle: (localId: string) => void;
   onOpenExistingDocument: (documentId: string) => void;
-}
-
-type DetailTab = 'metadata' | 'preview' | 'integrity';
-
-function hierarchyLabel(level?: HierarchyLevel): string {
-  switch (level) {
-    case 'title':
-      return 'Título';
-    case 'chapter':
-      return 'Capítulo';
-    case 'section':
-      return 'Sección';
-    case 'article':
-      return 'Artículo';
-    default:
-      return 'Párrafo';
-  }
-}
-
-function hierarchyIndent(level?: HierarchyLevel): string {
-  switch (level) {
-    case 'title':
-      return 'pl-3 font-semibold';
-    case 'chapter':
-      return 'pl-5 font-medium';
-    case 'section':
-      return 'pl-7';
-    case 'article':
-      return 'pl-9';
-    default:
-      return 'pl-5 text-[#525E70]';
-  }
 }
 
 export function QueueItemDetail({
   item,
+  activeStep,
   categories,
-  onClose,
+  portraits,
+  batchBusy,
+  onStepChange,
   onUpdateMetadata,
+  onUpdateSections,
+  onReparseWithProfile,
+  onToggleStructuralReview,
   onRecheckDuplicate,
+  onRequestSaveSingleDraft,
+  onRequestPublishSingle,
   onOpenExistingDocument,
 }: QueueItemDetailProps) {
-  const [tab, setTab] = useState<DetailTab>('metadata');
-  const [selectedSectionIdx, setSelectedSectionIdx] = useState(0);
+  const [structureMode, setStructureMode] = useState<'preview' | 'editor'>(
+    'preview'
+  );
 
   const sections = item.parseResult?.sections ?? [];
-  const safeSectionIdx =
-    selectedSectionIdx < sections.length ? selectedSectionIdx : 0;
-  const activeSection = sections[safeSectionIdx];
+  const activeProfile = resolveStructuralProfileForMetadata(
+    item.metadata,
+    item.parseResult?.structuralProfile
+  );
+
+  const destination = useMemo(
+    () =>
+      describeMobileDestination(
+        {
+          categorySlug: item.metadata.categorySlug,
+          title: item.metadata.title,
+          documentType: item.metadata.documentType,
+          congressOrPlenum: item.metadata.congressOrPlenum,
+          legislationStatus: item.metadata.legislationStatus,
+          author: item.metadata.author,
+          tags: parseTagsText(item.metadata.tagsText),
+        },
+        portraits
+      ),
+    [item.metadata, portraits]
+  );
+
+  const structuralWarnings = useMemo(
+    () =>
+      getStructuralWarningsForSections(
+        sections,
+        item.metadata,
+        item.parseResult?.structuralProfile
+      ),
+    [sections, item.metadata, item.parseResult?.structuralProfile]
+  );
 
   const isLocked =
     item.operationStatus === 'subiendo' ||
@@ -78,49 +119,52 @@ export function QueueItemDetail({
     item.operationStatus === 'publicando' ||
     item.operationStatus === 'publicado';
 
+  const canSaveDraft =
+    isItemEligibleForSelection(item) && !batchBusy && categories.length > 0;
+  const canPublish =
+    isItemEligibleForPublish(item) && !batchBusy && categories.length > 0;
+
   const metadataOriginText =
     item.metadataSource === 'manifest'
-      ? 'Completado desde manifiesto JSON'
+      ? 'Manifiesto JSON'
       : item.metadataSource === 'comundoc_header'
-        ? 'Extraído de cabecera COMUNDOC/1 (excluida del cuerpo)'
+        ? 'Cabecera COMUNDOC/1'
         : item.metadataSource === 'auto_suggested'
-          ? 'Sugerencia automática inicial (revisa antes de guardar)'
-          : 'Edición manual';
+          ? item.parseResult?.suggestionReason || 'Detección automática editable'
+          : item.parseResult?.classificationConfidence === 'ambiguous'
+            ? 'Ambiguo · selección manual requerida'
+            : 'Edición manual';
 
   return (
     <section
-      aria-label={`Revisión de ${item.fileName}`}
-      className="border border-[#E0DBD0] bg-white"
+      aria-label={`Revisión editorial de ${item.fileName}`}
+      className="border border-[#E2DDD2] bg-white"
     >
-      <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#E0DBD0] px-6 py-4">
+      {/* Cabecera del documento activo */}
+      <div className="border-b border-[#E2DDD2] px-5 py-4 sm:px-6">
         <div className="min-w-0 space-y-1">
-          <h2 className="truncate text-lg font-semibold text-[#17202E]">
+          <h2 className="font-editorial truncate text-xl font-bold text-[#17202E]">
             {item.metadata.title || item.fileName}
           </h2>
-          <p className="text-xs text-[#525E70]">
+          <p className="text-xs text-[#4C586A]">
             <span className="font-mono">{item.fileName}</span>
             <span aria-hidden="true"> · </span>
             <span className="font-mono tabular-nums">
               {formatBytes(item.fileSizeBytes)}
             </span>
             <span aria-hidden="true"> · </span>
+            <span className="font-mono tabular-nums">
+              {sections.length} secciones
+            </span>
+            <span aria-hidden="true"> · </span>
             <span>{metadataOriginText}</span>
           </p>
         </div>
-
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Cerrar panel de revisión"
-          className="inline-flex shrink-0 items-center gap-1.5 border border-[#C9C2B3] bg-white px-3 py-1.5 text-xs font-medium text-[#17202E] hover:bg-[#F3F0E9]"
-        >
-          <X className="h-3.5 w-3.5" />
-          Cerrar
-        </button>
       </div>
 
+      {/* Alertas bloqueantes / duplicados / advertencias estructurales */}
       {item.duplicateResult?.isDuplicate && (
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#C9363F]/25 bg-[#FCEEEF] px-6 py-3 text-xs text-[#8E1F27]">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#C9363F]/25 bg-[#FCEEEF] px-5 py-3 text-xs text-[#8E1F27] sm:px-6">
           <div className="flex items-start gap-2">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#C9363F]" />
             <div>
@@ -142,17 +186,17 @@ export function QueueItemDetail({
                   item.duplicateResult!.matches[0].documentId!
                 )
               }
-              className="inline-flex shrink-0 items-center gap-1.5 border border-[#C9363F] bg-white px-3 py-1.5 text-xs font-medium text-[#C9363F] hover:bg-[#FCEEEF]"
+              className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 border border-[#C9363F] bg-white px-3 py-1.5 text-xs font-medium text-[#C9363F] hover:bg-[#FCEEEF]"
             >
               <ExternalLink className="h-3.5 w-3.5" />
-              Ver documento existente
+              Abrir existente
             </button>
           )}
         </div>
       )}
 
       {item.validationErrors.length > 0 && (
-        <div className="border-b border-[#C9363F]/25 bg-[#FCEEEF] px-6 py-3 text-xs text-[#8E1F27]">
+        <div className="border-b border-[#C9363F]/25 bg-[#FCEEEF] px-5 py-3 text-xs text-[#8E1F27] sm:px-6">
           <p className="font-semibold">
             Errores bloqueantes ({item.validationErrors.length})
           </p>
@@ -164,750 +208,180 @@ export function QueueItemDetail({
         </div>
       )}
 
-      <div
-        role="tablist"
-        aria-label="Secciones de revisión documental"
-        className="flex flex-wrap items-center gap-6 border-b border-[#E0DBD0] bg-[#FAF8F4] px-6"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'metadata'}
-          onClick={() => setTab('metadata')}
-          className={`relative whitespace-nowrap py-3 text-sm font-medium transition-colors ${
-            tab === 'metadata'
-              ? 'text-[#0C3168]'
-              : 'text-[#525E70] hover:text-[#17202E]'
-          }`}
-        >
-          Metadatos
-          {tab === 'metadata' && (
-            <span
-              aria-hidden="true"
-              className="absolute right-0 bottom-0 left-0 h-[2px] bg-[#0C3168]"
-            />
-          )}
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'preview'}
-          onClick={() => setTab('preview')}
-          className={`relative whitespace-nowrap py-3 text-sm font-medium transition-colors ${
-            tab === 'preview'
-              ? 'text-[#0C3168]'
-              : 'text-[#525E70] hover:text-[#17202E]'
-          }`}
-        >
-          Índice y lectura (
-          <span className="font-mono tabular-nums">{sections.length}</span>)
-          {tab === 'preview' && (
-            <span
-              aria-hidden="true"
-              className="absolute right-0 bottom-0 left-0 h-[2px] bg-[#0C3168]"
-            />
-          )}
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'integrity'}
-          onClick={() => setTab('integrity')}
-          className={`relative whitespace-nowrap py-3 text-sm font-medium transition-colors ${
-            tab === 'integrity'
-              ? 'text-[#0C3168]'
-              : 'text-[#525E70] hover:text-[#17202E]'
-          }`}
-        >
-          Huellas y controles
-          {item.validationWarnings.length > 0 && (
-            <span className="ml-1.5 font-mono text-xs tabular-nums text-[#8A5306]">
-              ({item.validationWarnings.length})
-            </span>
-          )}
-          {tab === 'integrity' && (
-            <span
-              aria-hidden="true"
-              className="absolute right-0 bottom-0 left-0 h-[2px] bg-[#0C3168]"
-            />
-          )}
-        </button>
-      </div>
-
-      {tab === 'metadata' && (
-        <div className="space-y-6 p-6">
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-            <div className="space-y-1.5 lg:col-span-2">
-              <label
-                htmlFor={`meta-title-${item.localId}`}
-                className="block text-xs font-semibold text-[#17202E]"
-              >
-                Título *
-              </label>
-              <input
-                id={`meta-title-${item.localId}`}
-                type="text"
-                value={item.metadata.title}
-                disabled={isLocked}
-                onChange={(e) =>
-                  onUpdateMetadata(item.localId, { title: e.target.value })
-                }
-                className="w-full border border-[#C9C2B3] bg-white px-3 py-2 text-sm text-[#17202E] disabled:bg-[#F3F0E9]"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor={`meta-category-${item.localId}`}
-                className="block text-xs font-semibold text-[#17202E]"
-              >
-                Categoría *
-              </label>
-              <select
-                id={`meta-category-${item.localId}`}
-                value={item.metadata.categorySlug}
-                disabled={isLocked || categories.length === 0}
-                onChange={(e) =>
-                  onUpdateMetadata(item.localId, {
-                    categorySlug: e.target.value,
-                  })
-                }
-                className="w-full border border-[#C9C2B3] bg-white px-3 py-2 text-sm text-[#17202E] disabled:bg-[#F3F0E9]"
-              >
-                <option value="">Selecciona categoría...</option>
-                {categories.map((cat) => (
-                  <option key={cat.slug} value={cat.slug}>
-                    {cat.name || cat.title || cat.slug}
-                  </option>
+      {structuralWarnings.length > 0 && (
+        <div className="border-b border-[#8A5306]/30 bg-[#FBF4E7] px-5 py-3 text-xs text-[#6B4105] sm:px-6">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <p className="font-semibold">
+                Alertas estructurales ({structuralWarnings.length}) — puedes guardar borrador; confirma revisión antes de publicar
+              </p>
+              <ul className="list-disc space-y-0.5 pl-4">
+                {structuralWarnings.map((w, idx) => (
+                  <li key={`sw-${idx}`}>{w}</li>
                 ))}
-              </select>
+              </ul>
             </div>
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor={`meta-version-${item.localId}`}
-                className="block text-xs font-semibold text-[#17202E]"
-              >
-                Versión *
-              </label>
+            <label className="inline-flex min-h-[38px] cursor-pointer items-center gap-2 border border-[#8A5306]/40 bg-white px-3 py-2 text-xs font-medium text-[#17202E]">
               <input
-                id={`meta-version-${item.localId}`}
-                type="text"
-                value={item.metadata.versionLabel}
+                type="checkbox"
+                checked={Boolean(item.structuralReviewConfirmed)}
                 disabled={isLocked}
                 onChange={(e) =>
-                  onUpdateMetadata(item.localId, {
-                    versionLabel: e.target.value,
-                  })
+                  onToggleStructuralReview(item.localId, e.target.checked)
                 }
-                placeholder="v1.0"
-                className="w-full border border-[#C9C2B3] bg-white px-3 py-2 font-mono text-sm text-[#17202E] disabled:bg-[#F3F0E9]"
+                className="h-4 w-4 accent-[#0C3168]"
               />
-            </div>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor={`meta-date-${item.localId}`}
-                className="block text-xs font-semibold text-[#17202E]"
-              >
-                Fecha publicada
-              </label>
-              <input
-                id={`meta-date-${item.localId}`}
-                type="text"
-                value={item.metadata.publishedDate}
-                disabled={isLocked}
-                onChange={(e) =>
-                  onUpdateMetadata(item.localId, {
-                    publishedDate: e.target.value,
-                  })
-                }
-                placeholder="AAAA-MM-DD"
-                className="w-full border border-[#C9C2B3] bg-white px-3 py-2 font-mono text-sm text-[#17202E] disabled:bg-[#F3F0E9]"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor={`meta-method-${item.localId}`}
-                className="block text-xs font-semibold text-[#17202E]"
-              >
-                Método de extracción *
-              </label>
-              <select
-                id={`meta-method-${item.localId}`}
-                value={item.metadata.extractionMethod}
-                disabled={isLocked}
-                onChange={(e) =>
-                  onUpdateMetadata(item.localId, {
-                    extractionMethod: e.target.value as 'txt_utf8' | 'manual_txt',
-                  })
-                }
-                className="w-full border border-[#C9C2B3] bg-white px-3 py-2 font-mono text-sm text-[#17202E] disabled:bg-[#F3F0E9]"
-              >
-                <option value="txt_utf8">txt_utf8</option>
-                <option value="manual_txt">manual_txt</option>
-              </select>
-            </div>
-
-            <div className="space-y-1.5 md:col-span-2 lg:col-span-3">
-              <label
-                htmlFor={`meta-subtitle-${item.localId}`}
-                className="block text-xs font-medium text-[#17202E]"
-              >
-                Subtítulo
-              </label>
-              <input
-                id={`meta-subtitle-${item.localId}`}
-                type="text"
-                value={item.metadata.subtitle}
-                disabled={isLocked}
-                onChange={(e) =>
-                  onUpdateMetadata(item.localId, { subtitle: e.target.value })
-                }
-                className="w-full border border-[#C9C2B3] bg-white px-3 py-2 text-sm text-[#17202E] disabled:bg-[#F3F0E9]"
-              />
-            </div>
-
-            <div className="space-y-1.5 md:col-span-2 lg:col-span-3">
-              <label
-                htmlFor={`meta-summary-${item.localId}`}
-                className="block text-xs font-medium text-[#17202E]"
-              >
-                Resumen editorial
-              </label>
-              <textarea
-                id={`meta-summary-${item.localId}`}
-                rows={2}
-                value={item.metadata.summary}
-                disabled={isLocked}
-                onChange={(e) =>
-                  onUpdateMetadata(item.localId, { summary: e.target.value })
-                }
-                className="w-full border border-[#C9C2B3] bg-white px-3 py-2 text-sm text-[#17202E] disabled:bg-[#F3F0E9]"
-              />
-            </div>
-          </div>
-
-          <div className="border-t border-[#E0DBD0] pt-5">
-            <h3 className="mb-4 text-sm font-semibold text-[#17202E]">
-              Datos bibliográficos y fuente (opcionales)
-            </h3>
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={`meta-author-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  Autor / organismo
-                </label>
-                <input
-                  id={`meta-author-${item.localId}`}
-                  type="text"
-                  value={item.metadata.author}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, { author: e.target.value })
-                  }
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 text-sm disabled:bg-[#F3F0E9]"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={`meta-topic-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  Tema
-                </label>
-                <input
-                  id={`meta-topic-${item.localId}`}
-                  type="text"
-                  value={item.metadata.topic}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, { topic: e.target.value })
-                  }
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 text-sm disabled:bg-[#F3F0E9]"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={`meta-type-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  Tipo de documento
-                </label>
-                <input
-                  id={`meta-type-${item.localId}`}
-                  type="text"
-                  value={item.metadata.documentType}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, {
-                      documentType: e.target.value,
-                    })
-                  }
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 text-sm disabled:bg-[#F3F0E9]"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={`meta-code-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  Código documental
-                </label>
-                <input
-                  id={`meta-code-${item.localId}`}
-                  type="text"
-                  value={item.metadata.documentCode}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, {
-                      documentCode: e.target.value,
-                    })
-                  }
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 font-mono text-sm disabled:bg-[#F3F0E9]"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={`meta-congress-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  Congreso o pleno
-                </label>
-                <input
-                  id={`meta-congress-${item.localId}`}
-                  type="text"
-                  value={item.metadata.congressOrPlenum}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, {
-                      congressOrPlenum: e.target.value,
-                    })
-                  }
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 text-sm disabled:bg-[#F3F0E9]"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={`meta-leg-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  Vigencia legislativa
-                </label>
-                <select
-                  id={`meta-leg-${item.localId}`}
-                  value={item.metadata.legislationStatus}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, {
-                      legislationStatus: e.target
-                        .value as EditableDocumentMetadata['legislationStatus'],
-                    })
-                  }
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 text-sm disabled:bg-[#F3F0E9]"
-                >
-                  <option value="">Sin especificar (no inferir)</option>
-                  <option value="vigente">Vigente</option>
-                  <option value="derogada">Derogada</option>
-                  <option value="proyecto">Proyecto</option>
-                </select>
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={`meta-source-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  Nombre de fuente
-                </label>
-                <input
-                  id={`meta-source-${item.localId}`}
-                  type="text"
-                  value={item.metadata.sourceName}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, {
-                      sourceName: e.target.value,
-                    })
-                  }
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 text-sm disabled:bg-[#F3F0E9]"
-                />
-              </div>
-
-              <div className="space-y-1.5 lg:col-span-2">
-                <label
-                  htmlFor={`meta-url-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  URL de fuente (http/https)
-                </label>
-                <input
-                  id={`meta-url-${item.localId}`}
-                  type="url"
-                  value={item.metadata.sourceUrl}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, {
-                      sourceUrl: e.target.value,
-                    })
-                  }
-                  placeholder="https://"
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 font-mono text-sm disabled:bg-[#F3F0E9]"
-                />
-              </div>
-
-              <div className="space-y-1.5 lg:col-span-2">
-                <label
-                  htmlFor={`meta-ref-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  Referencia bibliográfica / edición
-                </label>
-                <input
-                  id={`meta-ref-${item.localId}`}
-                  type="text"
-                  value={item.metadata.sourceReference}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, {
-                      sourceReference: e.target.value,
-                    })
-                  }
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 text-sm disabled:bg-[#F3F0E9]"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={`meta-extkey-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  Clave externa
-                </label>
-                <input
-                  id={`meta-extkey-${item.localId}`}
-                  type="text"
-                  value={item.metadata.externalKey}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, {
-                      externalKey: e.target.value,
-                    })
-                  }
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 font-mono text-sm disabled:bg-[#F3F0E9]"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={`meta-verification-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  Estado de verificación
-                </label>
-                <select
-                  id={`meta-verification-${item.localId}`}
-                  value={item.metadata.verificationStatus}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, {
-                      verificationStatus: e.target
-                        .value as EditableDocumentMetadata['verificationStatus'],
-                    })
-                  }
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 text-sm disabled:bg-[#F3F0E9]"
-                >
-                  <option value="pending_verification">
-                    Pendiente de verificación
-                  </option>
-                  <option value="verified">Verificado</option>
-                </select>
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={`meta-reuse-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  Autorización de reúso
-                </label>
-                <select
-                  id={`meta-reuse-${item.localId}`}
-                  value={item.metadata.reuseAuthorization}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, {
-                      reuseAuthorization: e.target
-                        .value as EditableDocumentMetadata['reuseAuthorization'],
-                    })
-                  }
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 text-sm disabled:bg-[#F3F0E9]"
-                >
-                  <option value="pending_check">Pendiente de revisión</option>
-                  <option value="public_official_review_required">
-                    Oficial público (requiere revisión)
-                  </option>
-                  <option value="authorized">Autorizado</option>
-                </select>
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={`meta-pages-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  Total de páginas
-                </label>
-                <input
-                  id={`meta-pages-${item.localId}`}
-                  type="text"
-                  inputMode="numeric"
-                  value={item.metadata.pageCountText}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, {
-                      pageCountText: e.target.value,
-                    })
-                  }
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 font-mono text-sm tabular-nums disabled:bg-[#F3F0E9]"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={`meta-tags-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  Etiquetas (separadas por coma)
-                </label>
-                <input
-                  id={`meta-tags-${item.localId}`}
-                  type="text"
-                  value={item.metadata.tagsText}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, {
-                      tagsText: e.target.value,
-                    })
-                  }
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 text-sm disabled:bg-[#F3F0E9]"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={`meta-sort-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  Orden numérico
-                </label>
-                <input
-                  id={`meta-sort-${item.localId}`}
-                  type="text"
-                  inputMode="numeric"
-                  value={item.metadata.sortOrderText}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, {
-                      sortOrderText: e.target.value,
-                    })
-                  }
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 font-mono text-sm tabular-nums disabled:bg-[#F3F0E9]"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={`meta-note-${item.localId}`}
-                  className="block text-xs font-medium text-[#17202E]"
-                >
-                  Nota de cambio
-                </label>
-                <input
-                  id={`meta-note-${item.localId}`}
-                  type="text"
-                  value={item.metadata.changeNote}
-                  disabled={isLocked}
-                  onChange={(e) =>
-                    onUpdateMetadata(item.localId, {
-                      changeNote: e.target.value,
-                    })
-                  }
-                  className="w-full border border-[#C9C2B3] bg-white px-3 py-2 text-sm disabled:bg-[#F3F0E9]"
-                />
-              </div>
-            </div>
-            <p className="mt-4 text-xs text-[#6D7787]">
-              Los campos opcionales vacíos se omiten al enviar a Convex (nunca se
-              envía null).
-            </p>
+              <span>Confirmo revisión estructural</span>
+            </label>
           </div>
         </div>
       )}
 
-      {tab === 'preview' && (
-        <div className="grid grid-cols-1 divide-y divide-[#E0DBD0] lg:grid-cols-12 lg:divide-x lg:divide-y-0">
-          <div className="max-h-[540px] overflow-y-auto lg:col-span-5">
-            <div className="sticky top-0 flex items-center justify-between border-b border-[#E0DBD0] bg-[#FAF8F4] px-4 py-2.5 text-xs text-[#525E70]">
-              <span>
-                Índice ({' '}
-                <span className="font-mono tabular-nums text-[#17202E]">
-                  {sections.length}
-                </span>{' '}
-                / {LIMITS.MAX_SECTIONS_PER_VERSION})
-              </span>
-              <span className="font-mono tabular-nums">
-                {formatBytes(item.parseResult?.totalBytes ?? 0)}
-              </span>
+      {/* PASO 2: Clasificar y metadatos */}
+      {activeStep === 'classify' && (
+        <div className="p-5 sm:p-6">
+          <ContextualMetadataForm
+            idPrefix={`meta-${item.localId}`}
+            metadata={item.metadata}
+            categories={categories}
+            portraits={portraits}
+            disabled={isLocked}
+            showImportFields
+            onChange={(patch) => onUpdateMetadata(item.localId, patch)}
+          />
+        </div>
+      )}
+
+      {/* PASO 3: Secciones y vista previa móvil */}
+      {activeStep === 'structure' && (
+        <div className="space-y-5 p-5 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2DDD2] pb-4">
+            <div
+              role="group"
+              aria-label="Modo de revisión de contenido"
+              className="flex items-center gap-1 bg-[#F3EFE7] p-1"
+            >
+              <button
+                type="button"
+                onClick={() => setStructureMode('preview')}
+                className={`min-h-[34px] px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  structureMode === 'preview'
+                    ? 'bg-white text-[#0C3168]'
+                    : 'text-[#4C586A] hover:text-[#17202E]'
+                }`}
+              >
+                Vista previa móvil fiel
+              </button>
+              <button
+                type="button"
+                onClick={() => setStructureMode('editor')}
+                className={`min-h-[34px] px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  structureMode === 'editor'
+                    ? 'bg-white text-[#0C3168]'
+                    : 'text-[#4C586A] hover:text-[#17202E]'
+                }`}
+              >
+                Editor de secciones ({sections.length})
+              </button>
             </div>
 
-            {sections.length === 0 ? (
-              <p className="p-6 text-sm text-[#525E70]">
-                Sin secciones detectadas.
-              </p>
-            ) : (
-              <ul className="divide-y divide-[#E0DBD0]">
-                {sections.map((section, idx) => {
-                  const isActive = idx === safeSectionIdx;
-                  const headingTooLong =
-                    section.headingLength > LIMITS.MAX_HEADING_LENGTH;
-                  const bodyTooLarge =
-                    section.bodyBytes > LIMITS.MAX_SECTION_BODY_BYTES;
+            {item.rawBytes && !isLocked && (
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <span className="text-[#667080]">Reconstruir perfil:</span>
+                {(
+                  [
+                    { id: 'constitution', label: 'Constitución' },
+                    { id: 'transformations', label: '23 Ejes' },
+                    { id: 'generic', label: 'Estándar' },
+                  ] as const
+                ).map((prof) => {
+                  const isCurrent =
+                    (item.parseResult?.structuralProfile ?? 'generic') ===
+                    prof.id;
                   return (
-                    <li key={`${section.orderIndex}-${idx}`}>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedSectionIdx(idx)}
-                        className={`w-full py-2.5 pr-4 text-left text-xs transition-colors ${hierarchyIndent(section.hierarchyLevel)} ${
-                          isActive
-                            ? 'bg-[#EDF2F8] text-[#0C3168]'
-                            : 'text-[#17202E] hover:bg-[#FAF8F4]'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <span className="break-words">{section.heading}</span>
-                          <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#6D7787]">
-                            #{idx + 1}
-                          </span>
-                        </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[#6D7787]">
-                          <span>{hierarchyLabel(section.hierarchyLevel)}</span>
-                          {section.pageReference && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-mono tabular-nums">
-                                {section.pageReference}
-                              </span>
-                            </>
-                          )}
-                          <span aria-hidden="true">·</span>
-                          <span
-                            className={`font-mono tabular-nums ${bodyTooLarge ? 'text-[#C9363F]' : ''}`}
-                          >
-                            {formatBytes(section.bodyBytes)}
-                          </span>
-                          {headingTooLong && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-medium text-[#C9363F]">
-                                {section.headingLength} car.
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      </button>
-                    </li>
+                    <button
+                      key={prof.id}
+                      type="button"
+                      onClick={() => onReparseWithProfile(item.localId, prof.id)}
+                      className={`min-h-[32px] border px-2.5 py-1 text-xs font-medium ${
+                        isCurrent
+                          ? 'border-[#0C3168] bg-[#EDF2F8] text-[#0C3168]'
+                          : 'border-[#C9C2B3] bg-white text-[#17202E] hover:bg-[#F3EFE7]'
+                      }`}
+                    >
+                      {prof.label}
+                    </button>
                   );
                 })}
-              </ul>
+              </div>
             )}
           </div>
 
-          <div className="max-h-[540px] overflow-y-auto p-6 lg:col-span-7">
-            {activeSection ? (
-              <article className="space-y-4">
-                <div className="space-y-1 border-b border-[#E0DBD0] pb-3">
-                  <p className="text-xs text-[#525E70]">
-                    Sección{' '}
-                    <span className="font-mono tabular-nums">
-                      {activeSection.orderIndex + 1}
-                    </span>
-                    <span aria-hidden="true"> · </span>
-                    <span>{hierarchyLabel(activeSection.hierarchyLevel)}</span>
-                    {activeSection.pageReference && (
-                      <>
-                        <span aria-hidden="true"> · </span>
-                        <span className="font-mono tabular-nums">
-                          {activeSection.pageReference}
-                        </span>
-                      </>
-                    )}
-                    <span aria-hidden="true"> · </span>
-                    <span className="font-mono tabular-nums">
-                      {activeSection.headingLength}/{LIMITS.MAX_HEADING_LENGTH}{' '}
-                      car.
-                    </span>
-                    <span aria-hidden="true"> · </span>
-                    <span className="font-mono tabular-nums">
-                      {formatBytes(activeSection.bodyBytes)}/60.0 KB
-                    </span>
-                  </p>
-                  <h3 className="text-lg font-semibold leading-snug text-[#17202E]">
-                    {activeSection.heading}
-                  </h3>
-                </div>
-
-                <div className="max-w-[68ch] whitespace-pre-wrap text-[15px] leading-relaxed text-[#17202E]">
-                  {activeSection.body}
-                </div>
-              </article>
-            ) : (
-              <p className="text-sm text-[#525E70]">
-                Selecciona una sección del índice para leer su contenido.
-              </p>
-            )}
-          </div>
+          {structureMode === 'preview' ? (
+            <MobileStructurePreview
+              title={item.metadata.title || item.fileName}
+              sections={sections}
+              profile={activeProfile}
+              mobileDestinationSlot={destination.primarySlot}
+            />
+          ) : (
+            <SectionEditor
+              sections={sections}
+              disabled={isLocked}
+              onChange={(nextSections) =>
+                onUpdateSections(item.localId, nextSections)
+              }
+            />
+          )}
         </div>
       )}
 
-      {tab === 'integrity' && (
-        <div className="space-y-6 p-6">
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div className="space-y-1.5 border border-[#E0DBD0] bg-[#FAF8F4] p-4">
-              <p className="text-xs font-medium text-[#525E70]">
-                SHA-256 archivo original TXT
-              </p>
-              <p className="break-all font-mono text-xs text-[#17202E]">
-                {item.sourceFileSha256 || 'Calculando...'}
-              </p>
-            </div>
-            <div className="space-y-1.5 border border-[#E0DBD0] bg-[#FAF8F4] p-4">
-              <p className="text-xs font-medium text-[#525E70]">
-                SHA-256 contenido normalizado
-              </p>
-              <p className="break-all font-mono text-xs text-[#17202E]">
-                {item.contentSha256 || 'Calculando...'}
-              </p>
-            </div>
+      {/* PASO 4: Integridad, huellas y confirmación final */}
+      {activeStep === 'publish' && (
+        <div className="space-y-6 p-5 sm:p-6">
+          <div className="border border-[#E2DDD2] bg-[#FAF8F4] p-4">
+            <p className="text-xs font-semibold text-[#0C3168]">
+              Resumen antes de escribir en Convex
+            </p>
+            <dl className="mt-3 grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
+              <div>
+                <dt className="text-[#667080]">Destino en ComunDoc Android</dt>
+                <dd className="mt-0.5 font-semibold text-[#17202E]">
+                  {destination.primarySlot}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[#667080]">Versión y estructura</dt>
+                <dd className="mt-0.5 font-mono text-[#17202E]">
+                  {item.metadata.versionLabel || 'v1.0'} · {sections.length}{' '}
+                  secciones ({formatBytes(item.fileSizeBytes)})
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[#667080]">Marcadores [Página N] limpios</dt>
+                <dd className="mt-0.5 font-mono tabular-nums text-[#17202E]">
+                  {item.parseResult?.pageMarkersRemoved ?? 0} limpiados ·{' '}
+                  {item.parseResult?.mergedLineBreaks ?? 0} cortes de línea unidos
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[#667080]">Capacidad técnica</dt>
+                <dd className="mt-0.5 font-mono tabular-nums text-[#17202E]">
+                  {sections.length} / {LIMITS.MAX_SECTIONS_PER_VERSION} secciones
+                </dd>
+              </div>
+            </dl>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 border border-[#E0DBD0] p-4">
+          {/* Control de duplicados y huellas */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border border-[#E2DDD2] p-4">
             <div className="space-y-0.5 text-sm">
-              <p className="font-medium text-[#17202E]">
-                Consulta de duplicados en Convex
+              <p className="font-semibold text-[#17202E]">
+                Verificación de duplicados SHA-256
               </p>
               {item.duplicateCheckState === 'checking' && (
-                <p className="text-xs text-[#525E70]">
+                <p className="text-xs text-[#4C586A]">
                   Consultando <span className="font-mono">checkDuplicateFingerprint</span>...
                 </p>
               )}
@@ -915,20 +389,18 @@ export function QueueItemDetail({
                 !item.duplicateResult?.isDuplicate && (
                   <p className="inline-flex items-center gap-1.5 text-xs text-[#176A45]">
                     <CheckCircle2 className="h-3.5 w-3.5" />
-                    Sin coincidencias de huella en el catálogo.
+                    Sin coincidencias previas en Convex.
                   </p>
                 )}
               {item.duplicateCheckState === 'checked' &&
                 item.duplicateResult?.isDuplicate && (
                   <p className="text-xs text-[#C9363F]">
-                    Coincidencia encontrada: se bloquea la importación para evitar
-                    sobrescrituras accidentales.
+                    Duplicado detectado: bloqueado para proteger el catálogo.
                   </p>
                 )}
               {item.duplicateCheckState === 'error' && (
                 <p className="text-xs text-[#C9363F]">
-                  Error al consultar duplicados:{' '}
-                  {item.duplicateCheckError || 'reintenta la consulta.'}
+                  {item.duplicateCheckError || 'Error al comprobar huella.'}
                 </p>
               )}
             </div>
@@ -937,53 +409,95 @@ export function QueueItemDetail({
               type="button"
               onClick={() => onRecheckDuplicate(item.localId)}
               disabled={item.duplicateCheckState === 'checking'}
-              className="inline-flex items-center gap-1.5 border border-[#C9C2B3] bg-white px-3 py-1.5 text-xs font-medium text-[#17202E] hover:bg-[#F3F0E9] disabled:opacity-50"
+              className="inline-flex min-h-[36px] items-center gap-1.5 border border-[#C9C2B3] bg-white px-3 py-1.5 text-xs font-medium text-[#17202E] hover:bg-[#F3EFE7] disabled:opacity-50"
             >
               <RefreshCw className="h-3.5 w-3.5" />
-              Volver a comprobar
+              Recomprobar
             </button>
           </div>
 
-          <div className="space-y-2 border-t border-[#E0DBD0] pt-4 text-xs">
-            <p className="font-semibold text-[#17202E]">
-              Resumen de límites técnicos
-            </p>
-            <dl className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <div className="border border-[#E0DBD0] p-3">
-                <dt className="text-[#525E70]">Secciones detectadas</dt>
-                <dd className="mt-1 font-mono text-sm font-medium tabular-nums text-[#17202E]">
-                  {sections.length} / {LIMITS.MAX_SECTIONS_PER_VERSION}
-                </dd>
-              </div>
-              <div className="border border-[#E0DBD0] p-3">
-                <dt className="text-[#525E70]">Tamaño archivo original</dt>
-                <dd className="mt-1 font-mono text-sm font-medium tabular-nums text-[#17202E]">
-                  {formatBytes(item.fileSizeBytes)} / 20.00 MB
-                </dd>
-              </div>
-              <div className="border border-[#E0DBD0] p-3">
-                <dt className="text-[#525E70]">Páginas referenciadas</dt>
-                <dd className="mt-1 font-mono text-sm font-medium tabular-nums text-[#17202E]">
-                  {item.parseResult?.pageCount ?? '—'}
-                </dd>
-              </div>
-            </dl>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <div className="space-y-1 border border-[#E2DDD2] bg-[#FAF8F4] p-3.5">
+              <p className="text-[11px] font-semibold text-[#4C586A]">
+                SHA-256 archivo original TXT
+              </p>
+              <p className="break-all font-mono text-[11px] text-[#17202E]">
+                {item.sourceFileSha256 || 'Calculando...'}
+              </p>
+            </div>
+            <div className="space-y-1 border border-[#E2DDD2] bg-[#FAF8F4] p-3.5">
+              <p className="text-[11px] font-semibold text-[#4C586A]">
+                SHA-256 contenido normalizado
+              </p>
+              <p className="break-all font-mono text-[11px] text-[#17202E]">
+                {item.contentSha256 || 'Calculando...'}
+              </p>
+            </div>
           </div>
 
-          {item.validationWarnings.length > 0 && (
-            <div className="border border-[#8A5306]/25 bg-[#FBF4E7] p-4 text-xs text-[#6B4105]">
-              <p className="font-semibold">
-                Advertencias ({item.validationWarnings.length})
-              </p>
-              <ul className="mt-1.5 list-disc space-y-1 pl-4">
-                {item.validationWarnings.map((warn, idx) => (
-                  <li key={`${idx}-${warn}`}>{warn}</li>
-                ))}
-              </ul>
+          {/* Acciones explícitas con modal de confirmación */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2DDD2] pt-4">
+            <p className="max-w-md text-xs text-[#4C586A]">
+              Ningún cambio se guarda ni publica sin confirmar en el diálogo firmado con este navegador.
+            </p>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={!canSaveDraft}
+                onClick={() => onRequestSaveSingleDraft(item.localId)}
+                className="min-h-[40px] border border-[#0C3168] bg-white px-4 py-2 text-xs font-medium text-[#0C3168] transition-colors hover:bg-[#EDF2F8] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                Guardar borrador...
+              </button>
+              <button
+                type="button"
+                disabled={!canPublish}
+                onClick={() => onRequestPublishSingle(item.localId)}
+                className="min-h-[40px] bg-[#0C3168] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-[#09244D] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                Publicar en producción...
+              </button>
             </div>
-          )}
+          </div>
         </div>
       )}
+
+      {/* Pie de navegación entre pasos */}
+      <div className="flex items-center justify-between border-t border-[#E2DDD2] bg-[#FAF8F4] px-5 py-3 sm:px-6">
+        <button
+          type="button"
+          onClick={() =>
+            onStepChange(
+              activeStep === 'classify'
+                ? 'upload'
+                : activeStep === 'structure'
+                  ? 'classify'
+                  : 'structure'
+            )
+          }
+          className="inline-flex min-h-[38px] items-center gap-1.5 border border-[#C9C2B3] bg-white px-3.5 py-1.5 text-xs font-medium text-[#17202E] transition-colors hover:bg-[#F3EFE7]"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+          Paso anterior
+        </button>
+
+        {activeStep !== 'publish' && (
+          <button
+            type="button"
+            onClick={() =>
+              onStepChange(
+                activeStep === 'classify' ? 'structure' : 'publish'
+              )
+            }
+            className="inline-flex min-h-[38px] items-center gap-1.5 bg-[#0C3168] px-4 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#09244D]"
+          >
+            {activeStep === 'classify'
+              ? 'Siguiente: Secciones y vista móvil'
+              : 'Siguiente: Revisar y guardar'}
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        )}
+      </div>
     </section>
   );
 }

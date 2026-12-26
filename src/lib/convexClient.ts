@@ -2,8 +2,13 @@ import { ConvexHttpClient } from 'convex/browser';
 import { makeFunctionReference } from 'convex/server';
 import {
   CONVEX_DEPLOYMENT_URL,
+  type AddDocumentVersionArgs,
+  type AdminHomeHighlightItem,
   type AdminSession,
+  type AuthorPortraitSummary,
+  type AuthorSpeakerId,
   type AuthorizedDevicesListResult,
+  type AvailableHomeHighlightCandidates,
   type CatalogDocument,
   type CategoryItem,
   type CredentialType,
@@ -16,6 +21,7 @@ import {
   type DocumentVersion,
   type DuplicateCheckResult,
   type DuplicateMatch,
+  type HomeHighlightTargetType,
   type ImportDocumentArgs,
   type ImportDocumentResult,
   type OperationChallengeResult,
@@ -23,7 +29,10 @@ import {
   type SessionStatusResult,
   type StoredSection,
   type UpdateCredentialArgs,
+  type UpdateDocumentArgs,
+  type UpsertAuthorPortraitArgs,
   type UpsertCategoryArgs,
+  type UpsertSectionArgs,
 } from '../types/comundoc.ts';
 
 export interface ComunDocBackendClient {
@@ -109,6 +118,15 @@ export interface ComunDocBackendClient {
     documentId: string;
     versionId: string;
   }): Promise<StoredSection[]>;
+  listAuthorPortraits(args: {
+    sessionToken: string;
+  }): Promise<AuthorPortraitSummary[]>;
+  listHomeHighlights(args: {
+    sessionToken: string;
+  }): Promise<AdminHomeHighlightItem[]>;
+  listAvailableHomeHighlightCandidates(args: {
+    sessionToken: string;
+  }): Promise<AvailableHomeHighlightCandidates>;
 
   // Mutations protegidas por sessionToken + operationGrant de un solo uso
   upsertCategory(
@@ -121,15 +139,87 @@ export interface ComunDocBackendClient {
     sizeBytes?: number;
   }): Promise<string>;
   uploadSourceTextFile(uploadUrl: string, bytes: Uint8Array): Promise<string>;
+  uploadBinaryFile(
+    uploadUrl: string,
+    bytes: Uint8Array,
+    contentType: string
+  ): Promise<string>;
   importDocumentWithSections(
     args: ImportDocumentArgs & { operationGrant: string }
   ): Promise<ImportDocumentResult>;
+  updateDocument(
+    args: UpdateDocumentArgs & { operationGrant: string }
+  ): Promise<{ id: string; revision: number }>;
+  setDocumentStatus(args: {
+    sessionToken: string;
+    operationGrant: string;
+    documentId: string;
+    status: DocumentStatus;
+  }): Promise<{ id: string; status: DocumentStatus }>;
+  addDocumentVersion(
+    args: AddDocumentVersionArgs & { operationGrant: string }
+  ): Promise<{ versionId: string }>;
+  upsertSection(
+    args: UpsertSectionArgs & { operationGrant: string }
+  ): Promise<{ sectionId: string }>;
   publishVersion(args: {
     sessionToken: string;
     operationGrant: string;
     documentId: string;
     versionId: string;
   }): Promise<unknown>;
+
+  // Retratos oficiales por orador (Discursos)
+  generateAuthorPortraitUploadUrl(args: {
+    sessionToken: string;
+    operationGrant: string;
+    mimeType: string;
+    sizeBytes?: number;
+  }): Promise<string>;
+  upsertAuthorPortrait(
+    args: UpsertAuthorPortraitArgs & { operationGrant: string }
+  ): Promise<{
+    id: string;
+    speakerId: AuthorSpeakerId;
+    revision: number;
+    updatedAt: number;
+  }>;
+  removeAuthorPortrait(args: {
+    sessionToken: string;
+    operationGrant: string;
+    speakerId: AuthorSpeakerId;
+  }): Promise<{
+    removed: boolean;
+    speakerId: AuthorSpeakerId;
+    revision: number;
+  }>;
+
+  // Novedades de Inicio (homeHighlights)
+  addHomeHighlight(args: {
+    sessionToken: string;
+    operationGrant: string;
+    targetType: HomeHighlightTargetType;
+    documentId?: string;
+    newsId?: string;
+    setAsFeatured?: boolean;
+  }): Promise<{ id: string }>;
+  reorderHomeHighlights(args: {
+    sessionToken: string;
+    operationGrant: string;
+    orderedIds: string[];
+  }): Promise<{ updated: number }>;
+  setFeaturedHomeHighlight(args: {
+    sessionToken: string;
+    operationGrant: string;
+    highlightId: string;
+    isFeatured: boolean;
+  }): Promise<{ id: string; isFeatured: boolean }>;
+  removeHomeHighlight(args: {
+    sessionToken: string;
+    operationGrant: string;
+    highlightId: string;
+  }): Promise<{ removed: boolean }>;
+
   invokeHomeHighlightMutation?<TResult = unknown>(
     operation: `adminHomeHighlights:${string}`,
     args: Record<string, unknown> & {
@@ -294,6 +384,35 @@ const importDocumentWithSectionsRef = makeFunctionReference<
   ImportDocumentResult
 >('adminCatalog:importDocumentWithSections');
 
+const updateDocumentRef = makeFunctionReference<
+  'mutation',
+  UpdateDocumentArgs & Record<string, unknown> & { operationGrant: string },
+  { id: string; revision: number }
+>('adminCatalog:updateDocument');
+
+const setDocumentStatusRef = makeFunctionReference<
+  'mutation',
+  {
+    sessionToken: string;
+    operationGrant: string;
+    documentId: string;
+    status: DocumentStatus;
+  },
+  { id: string; status: DocumentStatus }
+>('adminCatalog:setDocumentStatus');
+
+const addDocumentVersionRef = makeFunctionReference<
+  'mutation',
+  AddDocumentVersionArgs & Record<string, unknown> & { operationGrant: string },
+  { versionId: string }
+>('adminCatalog:addDocumentVersion');
+
+const upsertSectionRef = makeFunctionReference<
+  'mutation',
+  UpsertSectionArgs & Record<string, unknown> & { operationGrant: string },
+  { sectionId: string }
+>('adminCatalog:upsertSection');
+
 const publishVersionRef = makeFunctionReference<
   'mutation',
   {
@@ -323,6 +442,104 @@ const listSectionsByVersionRef = makeFunctionReference<
   StoredSection[]
 >('adminCatalog:listSectionsByVersion');
 
+const listAuthorPortraitsRef = makeFunctionReference<
+  'query',
+  { sessionToken: string },
+  AuthorPortraitSummary[]
+>('adminCatalog:listAuthorPortraits');
+
+const generateAuthorPortraitUploadUrlRef = makeFunctionReference<
+  'mutation',
+  {
+    sessionToken: string;
+    operationGrant: string;
+    mimeType: string;
+    sizeBytes?: number;
+  },
+  string | { uploadUrl: string }
+>('adminCatalog:generateAuthorPortraitUploadUrl');
+
+const upsertAuthorPortraitRef = makeFunctionReference<
+  'mutation',
+  UpsertAuthorPortraitArgs & Record<string, unknown> & { operationGrant: string },
+  {
+    id: string;
+    speakerId: AuthorSpeakerId;
+    revision: number;
+    updatedAt: number;
+  }
+>('adminCatalog:upsertAuthorPortrait');
+
+const removeAuthorPortraitRef = makeFunctionReference<
+  'mutation',
+  {
+    sessionToken: string;
+    operationGrant: string;
+    speakerId: AuthorSpeakerId;
+  },
+  {
+    removed: boolean;
+    speakerId: AuthorSpeakerId;
+    revision: number;
+  }
+>('adminCatalog:removeAuthorPortrait');
+
+const listHomeHighlightsRef = makeFunctionReference<
+  'query',
+  { sessionToken: string },
+  AdminHomeHighlightItem[]
+>('adminHomeHighlights:listHomeHighlights');
+
+const listAvailableHomeHighlightCandidatesRef = makeFunctionReference<
+  'query',
+  { sessionToken: string },
+  AvailableHomeHighlightCandidates
+>('adminHomeHighlights:listAvailableCandidates');
+
+const addHomeHighlightRef = makeFunctionReference<
+  'mutation',
+  {
+    sessionToken: string;
+    operationGrant: string;
+    targetType: HomeHighlightTargetType;
+    documentId?: string;
+    newsId?: string;
+    setAsFeatured?: boolean;
+  },
+  { id: string }
+>('adminHomeHighlights:addHomeHighlight');
+
+const reorderHomeHighlightsRef = makeFunctionReference<
+  'mutation',
+  {
+    sessionToken: string;
+    operationGrant: string;
+    orderedIds: string[];
+  },
+  { updated: number }
+>('adminHomeHighlights:reorderHomeHighlights');
+
+const setFeaturedHomeHighlightRef = makeFunctionReference<
+  'mutation',
+  {
+    sessionToken: string;
+    operationGrant: string;
+    highlightId: string;
+    isFeatured: boolean;
+  },
+  { id: string; isFeatured: boolean }
+>('adminHomeHighlights:setFeaturedHomeHighlight');
+
+const removeHomeHighlightRef = makeFunctionReference<
+  'mutation',
+  {
+    sessionToken: string;
+    operationGrant: string;
+    highlightId: string;
+  },
+  { removed: boolean }
+>('adminHomeHighlights:removeHomeHighlight');
+
 function normalizeDuplicateResponse(raw: unknown): DuplicateCheckResult {
   if (!raw || typeof raw !== 'object') {
     return { isDuplicate: false, matches: [], raw };
@@ -349,9 +566,17 @@ function normalizeDuplicateResponse(raw: unknown): DuplicateCheckResult {
         typeof rec.categorySlug === 'string' ? rec.categorySlug : undefined,
       status: typeof rec.status === 'string' ? rec.status : undefined,
       versionLabel:
-        typeof rec.versionLabel === 'string' ? rec.versionLabel : undefined,
+        typeof rec.versionLabel === 'string'
+          ? rec.versionLabel
+          : typeof rec.currentVersionLabel === 'string'
+            ? rec.currentVersionLabel
+            : undefined,
       matchedBy:
-        typeof rec.matchedBy === 'string' ? rec.matchedBy : matchedBy,
+        typeof rec.matchedBy === 'string'
+          ? rec.matchedBy
+          : typeof rec.matchType === 'string'
+            ? rec.matchType
+            : matchedBy,
     });
   };
 
@@ -436,10 +661,52 @@ export function isValidCredentialType(value: string): value is CredentialType {
   return value === 'auto' || value === 'pin' || value === 'password';
 }
 
+function extractUploadUrlResult(result: string | { uploadUrl: string }): string {
+  if (typeof result === 'string' && result.trim()) {
+    return result.trim();
+  }
+  if (result && typeof result === 'object' && typeof result.uploadUrl === 'string') {
+    return result.uploadUrl.trim();
+  }
+  throw new Error('El servidor no devolvió una URL de subida válida.');
+}
+
 export function createConvexComunDocClient(
   deploymentUrl: string = CONVEX_DEPLOYMENT_URL
 ): ComunDocBackendClient {
   const client = new ConvexHttpClient(deploymentUrl);
+
+  async function uploadBinaryFileImpl(
+    uploadUrl: string,
+    bytes: Uint8Array,
+    contentType: string
+  ): Promise<string> {
+    const parsed = new URL(uploadUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error('La URL de subida devuelta por el servidor no es segura.');
+    }
+
+    const bodyCopy = new Uint8Array(bytes.byteLength);
+    bodyCopy.set(bytes);
+
+    const response = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': contentType,
+      },
+      body: bodyCopy,
+    });
+
+    if (!response.ok) {
+      throw new Error(`Falló la subida del archivo (HTTP ${response.status}).`);
+    }
+
+    const json = (await response.json()) as { storageId?: string };
+    if (!json?.storageId || typeof json.storageId !== 'string') {
+      throw new Error('La subida del archivo no devolvió un storageId válido.');
+    }
+    return json.storageId;
+  }
 
   return {
     deploymentUrl,
@@ -584,47 +851,49 @@ export function createConvexComunDocClient(
         mutationArgs.sizeBytes = args.sizeBytes;
       }
       const result = await client.mutation(generateSourceUploadUrlRef, mutationArgs);
-      if (typeof result === 'string' && result.trim()) {
-        return result.trim();
-      }
-      if (result && typeof result === 'object' && typeof result.uploadUrl === 'string') {
-        return result.uploadUrl.trim();
-      }
-      throw new Error('El servidor no devolvió una URL de subida válida.');
+      return extractUploadUrlResult(result);
     },
 
     async uploadSourceTextFile(uploadUrl, bytes) {
-      const parsed = new URL(uploadUrl);
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        throw new Error('La URL de subida devuelta por el servidor no es segura.');
-      }
-
-      const bodyCopy = new Uint8Array(bytes.byteLength);
-      bodyCopy.set(bytes);
-
-      const response = await fetch(uploadUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'text/plain',
-        },
-        body: bodyCopy,
-      });
-
-      if (!response.ok) {
-        throw new Error(`Falló la subida del archivo TXT (HTTP ${response.status}).`);
-      }
-
-      const json = (await response.json()) as { storageId?: string };
-      if (!json?.storageId || typeof json.storageId !== 'string') {
-        throw new Error('La subida del TXT no devolvió un storageId válido.');
-      }
-      return json.storageId;
+      return uploadBinaryFileImpl(uploadUrl, bytes, 'text/plain');
     },
+
+    uploadBinaryFile: uploadBinaryFileImpl,
 
     async importDocumentWithSections(args) {
       return client.mutation(
         importDocumentWithSectionsRef,
         args as ImportDocumentArgs & Record<string, unknown> & { operationGrant: string }
+      );
+    },
+
+    async updateDocument(args) {
+      return client.mutation(
+        updateDocumentRef,
+        args as UpdateDocumentArgs & Record<string, unknown> & { operationGrant: string }
+      );
+    },
+
+    async setDocumentStatus(args) {
+      return client.mutation(setDocumentStatusRef, {
+        sessionToken: args.sessionToken,
+        operationGrant: args.operationGrant,
+        documentId: args.documentId,
+        status: args.status,
+      });
+    },
+
+    async addDocumentVersion(args) {
+      return client.mutation(
+        addDocumentVersionRef,
+        args as AddDocumentVersionArgs & Record<string, unknown> & { operationGrant: string }
+      );
+    },
+
+    async upsertSection(args) {
+      return client.mutation(
+        upsertSectionRef,
+        args as UpsertSectionArgs & Record<string, unknown> & { operationGrant: string }
       );
     },
 
@@ -642,6 +911,112 @@ export function createConvexComunDocClient(
         upsertCategoryRef,
         args as UpsertCategoryArgs & Record<string, unknown> & { operationGrant: string }
       );
+    },
+
+    async listAuthorPortraits(args) {
+      const result = await client.query(listAuthorPortraitsRef, {
+        sessionToken: args.sessionToken,
+      });
+      return Array.isArray(result) ? result : [];
+    },
+
+    async generateAuthorPortraitUploadUrl(args) {
+      const mutationArgs: {
+        sessionToken: string;
+        operationGrant: string;
+        mimeType: string;
+        sizeBytes?: number;
+      } = {
+        sessionToken: args.sessionToken,
+        operationGrant: args.operationGrant,
+        mimeType: args.mimeType,
+      };
+      if (typeof args.sizeBytes === 'number' && Number.isFinite(args.sizeBytes)) {
+        mutationArgs.sizeBytes = args.sizeBytes;
+      }
+      const result = await client.mutation(
+        generateAuthorPortraitUploadUrlRef,
+        mutationArgs
+      );
+      return extractUploadUrlResult(result);
+    },
+
+    async upsertAuthorPortrait(args) {
+      return client.mutation(
+        upsertAuthorPortraitRef,
+        args as UpsertAuthorPortraitArgs & Record<string, unknown> & { operationGrant: string }
+      );
+    },
+
+    async removeAuthorPortrait(args) {
+      return client.mutation(removeAuthorPortraitRef, {
+        sessionToken: args.sessionToken,
+        operationGrant: args.operationGrant,
+        speakerId: args.speakerId,
+      });
+    },
+
+    async listHomeHighlights(args) {
+      const result = await client.query(listHomeHighlightsRef, {
+        sessionToken: args.sessionToken,
+      });
+      return Array.isArray(result) ? result : [];
+    },
+
+    async listAvailableHomeHighlightCandidates(args) {
+      const result = await client.query(listAvailableHomeHighlightCandidatesRef, {
+        sessionToken: args.sessionToken,
+      });
+      return {
+        documents: Array.isArray(result?.documents) ? result.documents : [],
+        news: Array.isArray(result?.news) ? result.news : [],
+      };
+    },
+
+    async addHomeHighlight(args) {
+      const mutationArgs: {
+        sessionToken: string;
+        operationGrant: string;
+        targetType: HomeHighlightTargetType;
+        documentId?: string;
+        newsId?: string;
+        setAsFeatured?: boolean;
+      } = {
+        sessionToken: args.sessionToken,
+        operationGrant: args.operationGrant,
+        targetType: args.targetType,
+      };
+      if (args.documentId) mutationArgs.documentId = args.documentId;
+      if (args.newsId) mutationArgs.newsId = args.newsId;
+      if (typeof args.setAsFeatured === 'boolean') {
+        mutationArgs.setAsFeatured = args.setAsFeatured;
+      }
+      return client.mutation(addHomeHighlightRef, mutationArgs);
+    },
+
+    async reorderHomeHighlights(args) {
+      return client.mutation(reorderHomeHighlightsRef, {
+        sessionToken: args.sessionToken,
+        operationGrant: args.operationGrant,
+        orderedIds: args.orderedIds,
+      });
+    },
+
+    async setFeaturedHomeHighlight(args) {
+      return client.mutation(setFeaturedHomeHighlightRef, {
+        sessionToken: args.sessionToken,
+        operationGrant: args.operationGrant,
+        highlightId: args.highlightId,
+        isFeatured: args.isFeatured,
+      });
+    },
+
+    async removeHomeHighlight(args) {
+      return client.mutation(removeHomeHighlightRef, {
+        sessionToken: args.sessionToken,
+        operationGrant: args.operationGrant,
+        highlightId: args.highlightId,
+      });
     },
 
     async invokeHomeHighlightMutation<TResult = unknown>(

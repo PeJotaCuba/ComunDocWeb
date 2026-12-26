@@ -5,7 +5,23 @@ import {
   buildInitialMetadata,
   decodeUtf8Strict,
   parseDocumentText,
+  recalculateParsedSections,
 } from '../src/lib/documentParser.ts';
+import {
+  cleanDocumentLinesForAndroid,
+  parseConstitutionFromSections,
+  parseTransformationAxesFromSections,
+  stripDuplicatedHeadingFromBody,
+} from '../src/lib/androidStructureParsers.ts';
+import {
+  buildPlenumDisplayString,
+  classifyEditorialDocument,
+  CONSTITUTION_CANONICAL_TAG,
+  describeMobileDestination,
+  isConstitutionReformText,
+  syncCanonicalTagsForChange,
+  TRANSFORMACIONES_CANONICAL_TAGS,
+} from '../src/lib/editorialClassifier.ts';
 import {
   applyManifestToMetadata,
   findManifestMatch,
@@ -56,18 +72,28 @@ import {
 import { sha256FromBytes, sha256FromText } from '../src/lib/sha256.ts';
 import {
   buildImportPayload,
+  buildUpdateDocumentPayload,
+  hasUnconfirmedStructuralWarnings,
+  isItemEligibleForPublish,
+  isItemEligibleForSelection,
   utf8ByteLength,
+  validateEditableMetadata,
   validateMetadataAndParse,
 } from '../src/lib/validation.ts';
 import {
   ALLOWED_CATEGORY_SLUGS,
   CONVEX_DEPLOYMENT_URL,
   LIMITS,
+  type AdminHomeHighlightItem,
+  type AuthorPortraitSummary,
+  type AuthorSpeakerId,
   type CatalogDocument,
   type CategoryItem,
   type DeviceLimitValue,
+  type DocumentStatus,
   type DocumentVersion,
   type QueueItem,
+  type StoredSection,
 } from '../src/types/comundoc.ts';
 import {
   computeMissingCategories,
@@ -617,6 +643,81 @@ async function runFullDeviceAuthAndEditorialMockTests() {
   ]);
   const docsStore = new Map<string, CatalogDocument>();
   const versionsStore = new Map<string, DocumentVersion[]>();
+  const sectionsStore = new Map<string, StoredSection[]>();
+  const portraitsStore = new Map<AuthorSpeakerId, AuthorPortraitSummary>([
+    [
+      'fidel-castro-ruz',
+      {
+        speakerId: 'fidel-castro-ruz',
+        displayName: 'Fidel Castro Ruz',
+        hasPortrait: false,
+        revision: 0,
+        updatedAt: null,
+      },
+    ],
+    [
+      'raul-castro-ruz',
+      {
+        speakerId: 'raul-castro-ruz',
+        displayName: 'Raúl Castro Ruz',
+        hasPortrait: false,
+        revision: 0,
+        updatedAt: null,
+      },
+    ],
+    [
+      'miguel-diaz-canel-bermudez',
+      {
+        speakerId: 'miguel-diaz-canel-bermudez',
+        displayName: 'Miguel Díaz-Canel Bermúdez',
+        hasPortrait: false,
+        revision: 0,
+        updatedAt: null,
+      },
+    ],
+  ]);
+  const newsStore = new Map<
+    string,
+    {
+      _id: string;
+      title: string;
+      summary: string;
+      sourceName: string;
+      publishedDate: string;
+      status: DocumentStatus;
+    }
+  >([
+    [
+      'news-pub-1',
+      {
+        _id: 'news-pub-1',
+        title: 'Nota editorial publicada sobre el X Pleno',
+        summary: 'Resumen editorial verificado para Inicio.',
+        sourceName: 'Redacción ComunDoc',
+        publishedDate: '2025-12-15',
+        status: 'publicado',
+      },
+    ],
+    [
+      'news-draft-1',
+      {
+        _id: 'news-draft-1',
+        title: 'Borrador interno de noticia',
+        summary: 'No debe aparecer como candidato publicable.',
+        sourceName: 'Redacción ComunDoc',
+        publishedDate: '2025-12-16',
+        status: 'borrador',
+      },
+    ],
+  ]);
+  const highlightsStore: Array<{
+    _id: string;
+    targetType: 'document' | 'news';
+    targetId: string;
+    sortOrder: number;
+    isFeatured: boolean;
+    updatedAt: number;
+  }> = [];
   const knownHashes = new Set<string>();
   const capturedOperations: Array<{ operation: string; grant: string }> = [];
   let failCategorySlugOnce: string | null = 'discursos';
@@ -1021,8 +1122,10 @@ async function runFullDeviceAuthAndEditorialMockTests() {
     async listVersionsByDocument({ documentId }) {
       return versionsStore.get(documentId) || [];
     },
-    async listSectionsByVersion() {
-      return [];
+    async listSectionsByVersion({ versionId }) {
+      return [...(sectionsStore.get(versionId) || [])].sort(
+        (a, b) => a.orderIndex - b.orderIndex
+      );
     },
     async generateSourceUploadUrl(args) {
       const { sessionToken, operationGrant, ...rest } = args;
@@ -1055,10 +1158,20 @@ async function runFullDeviceAuthAndEditorialMockTests() {
       docsStore.set(documentId, {
         _id: documentId,
         title: args.title,
+        subtitle: args.subtitle,
+        summary: args.summary,
         categorySlug: args.categorySlug,
+        documentType: args.documentType,
+        congressOrPlenum: args.congressOrPlenum,
+        author: args.author,
+        legislationStatus: args.legislationStatus,
+        tags: args.tags,
+        sortOrder: args.sortOrder,
         status: 'borrador',
         versionLabel: args.versionLabel,
+        currentVersionLabel: args.versionLabel,
         sectionCount: args.sections.length,
+        versionCount: 1,
       });
       versionsStore.set(documentId, [
         {
@@ -1067,11 +1180,121 @@ async function runFullDeviceAuthAndEditorialMockTests() {
           versionLabel: args.versionLabel,
           status: 'borrador',
           sectionCount: args.sections.length,
+          isCurrent: false,
         },
       ]);
+      sectionsStore.set(
+        versionId,
+        args.sections.map((s, idx) => ({
+          _id: `sec-${versionId}-${idx}`,
+          orderIndex: s.orderIndex,
+          heading: s.heading,
+          body: s.body,
+          pageReference: s.pageReference,
+          hierarchyLevel: s.hierarchyLevel,
+        }))
+      );
       if (args.contentSha256) knownHashes.add(args.contentSha256);
       if (args.sourceFileSha256) knownHashes.add(args.sourceFileSha256);
       return { documentId, versionId, sectionCount: args.sections.length, isNewVersion: false };
+    },
+    async updateDocument(args) {
+      const { sessionToken, operationGrant, ...rest } = args;
+      await verifyAndConsumeGrant(
+        sessionToken,
+        'adminCatalog:updateDocument',
+        operationGrant,
+        rest
+      );
+      const doc = docsStore.get(args.documentId);
+      assert.ok(doc, 'Documento inexistente en updateDocument');
+      doc.categorySlug = args.categorySlug;
+      doc.title = args.title;
+      doc.subtitle = args.subtitle;
+      doc.summary = args.summary;
+      doc.author = args.author;
+      doc.topic = args.topic;
+      doc.documentCode = args.documentCode;
+      doc.documentType = args.documentType;
+      doc.congressOrPlenum = args.congressOrPlenum;
+      doc.legislationStatus = args.legislationStatus;
+      doc.tags = args.tags;
+      doc.sortOrder = args.sortOrder;
+      doc.status = args.status;
+      doc.revision = (doc.revision ?? 0) + 1;
+      return { id: args.documentId, revision: doc.revision };
+    },
+    async setDocumentStatus(args) {
+      await verifyAndConsumeGrant(
+        args.sessionToken,
+        'adminCatalog:setDocumentStatus',
+        args.operationGrant,
+        { documentId: args.documentId, status: args.status }
+      );
+      const doc = docsStore.get(args.documentId);
+      assert.ok(doc, 'Documento inexistente en setDocumentStatus');
+      doc.status = args.status;
+      return { id: args.documentId, status: args.status };
+    },
+    async addDocumentVersion(args) {
+      const { sessionToken, operationGrant, ...rest } = args;
+      await verifyAndConsumeGrant(
+        sessionToken,
+        'adminCatalog:addDocumentVersion',
+        operationGrant,
+        rest
+      );
+      const doc = docsStore.get(args.documentId);
+      assert.ok(doc, 'Documento inexistente en addDocumentVersion');
+      const existing = versionsStore.get(args.documentId) || [];
+      const versionId = `ver-${args.documentId}-${existing.length + 1}`;
+      const created: DocumentVersion = {
+        _id: versionId,
+        documentId: args.documentId,
+        versionLabel: args.versionLabel,
+        effectiveDate: args.effectiveDate,
+        changeNote: args.changeNote,
+        sourceReference: args.sourceReference,
+        status: args.status,
+        isCurrent: args.setAsCurrent,
+        sectionCount: 0,
+      };
+      if (args.setAsCurrent) {
+        for (const v of existing) v.isCurrent = false;
+        doc.currentVersionId = versionId;
+        doc.currentVersionLabel = args.versionLabel;
+      }
+      versionsStore.set(args.documentId, [created, ...existing]);
+      sectionsStore.set(versionId, []);
+      doc.versionCount = existing.length + 1;
+      return { versionId };
+    },
+    async upsertSection(args) {
+      const { sessionToken, operationGrant, ...rest } = args;
+      await verifyAndConsumeGrant(
+        sessionToken,
+        'adminCatalog:upsertSection',
+        operationGrant,
+        rest
+      );
+      const list = sectionsStore.get(args.versionId) || [];
+      const sectionId = args.sectionId || `sec-${args.versionId}-${args.orderIndex}`;
+      const next: StoredSection = {
+        _id: sectionId,
+        orderIndex: args.orderIndex,
+        heading: args.heading,
+        body: args.body,
+        pageReference: args.pageReference,
+        hierarchyLevel: args.hierarchyLevel,
+      };
+      const idx = list.findIndex((s) => s._id === sectionId || s.orderIndex === args.orderIndex);
+      if (idx >= 0) list[idx] = next;
+      else list.push(next);
+      sectionsStore.set(args.versionId, list);
+      const vers = versionsStore.get(args.documentId) || [];
+      const targetVer = vers.find((v) => v._id === args.versionId);
+      if (targetVer) targetVer.sectionCount = list.length;
+      return { sectionId };
     },
     async publishVersion(args) {
       await verifyAndConsumeGrant(
@@ -1084,11 +1307,255 @@ async function runFullDeviceAuthAndEditorialMockTests() {
       assert.ok(doc);
       doc.status = 'publicado';
       const vers = versionsStore.get(args.documentId) || [];
+      for (const v of vers) {
+        v.isActive = false;
+        v.isCurrent = false;
+      }
       const target = vers.find((v) => v._id === args.versionId);
       assert.ok(target);
       target.status = 'publicado';
       target.isActive = true;
+      target.isCurrent = true;
+      doc.currentVersionId = args.versionId;
+      doc.currentVersionLabel = target.versionLabel;
       return { ok: true };
+    },
+    async listAuthorPortraits({ sessionToken }) {
+      assert.ok(activeSessions.has(sessionToken));
+      return Array.from(portraitsStore.values());
+    },
+    async generateAuthorPortraitUploadUrl(args) {
+      const { sessionToken, operationGrant, ...rest } = args;
+      await verifyAndConsumeGrant(
+        sessionToken,
+        'adminCatalog:generateAuthorPortraitUploadUrl',
+        operationGrant,
+        rest
+      );
+      return 'https://upload.sim.local/portrait';
+    },
+    async uploadBinaryFile(_uploadUrl, bytes, mimeType) {
+      assert.ok(bytes.byteLength > 0);
+      assert.ok(mimeType.startsWith('image/'));
+      return `storage-img-${Date.now()}`;
+    },
+    async upsertAuthorPortrait(args) {
+      const { sessionToken, operationGrant, ...rest } = args;
+      await verifyAndConsumeGrant(
+        sessionToken,
+        'adminCatalog:upsertAuthorPortrait',
+        operationGrant,
+        rest
+      );
+      const current = portraitsStore.get(args.speakerId);
+      assert.ok(current);
+      const updated: AuthorPortraitSummary = {
+        ...current,
+        hasPortrait: true,
+        imageStorageId: args.imageStorageId,
+        imageUrl: `https://famous-emu-297.convex.cloud/api/storage/${args.imageStorageId}`,
+        imageAlt: args.imageAlt,
+        imageCredit: args.imageCredit,
+        mimeType: args.mimeType,
+        sizeBytes: args.sizeBytes,
+        revision: current.revision + 1,
+        updatedAt: Date.now(),
+      };
+      portraitsStore.set(args.speakerId, updated);
+      return {
+        id: `portrait-${args.speakerId}`,
+        speakerId: args.speakerId,
+        revision: updated.revision,
+        updatedAt: updated.updatedAt ?? Date.now(),
+      };
+    },
+    async removeAuthorPortrait(args) {
+      await verifyAndConsumeGrant(
+        args.sessionToken,
+        'adminCatalog:removeAuthorPortrait',
+        args.operationGrant,
+        { speakerId: args.speakerId }
+      );
+      const current = portraitsStore.get(args.speakerId);
+      assert.ok(current);
+      const nextRev = current.revision + 1;
+      portraitsStore.set(args.speakerId, {
+        speakerId: current.speakerId,
+        displayName: current.displayName,
+        hasPortrait: false,
+        revision: nextRev,
+        updatedAt: Date.now(),
+      });
+      return {
+        removed: true,
+        speakerId: args.speakerId,
+        revision: nextRev,
+      };
+    },
+    async listHomeHighlights({ sessionToken }) {
+      assert.ok(activeSessions.has(sessionToken));
+      return [...highlightsStore]
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .map((h): AdminHomeHighlightItem => {
+          if (h.targetType === 'document') {
+            const doc = docsStore.get(h.targetId);
+            const isTargetAvailable = Boolean(doc);
+            const targetStatus = (doc?.status as DocumentStatus) ?? null;
+            return {
+              _id: h._id,
+              targetType: 'document',
+              targetId: h.targetId,
+              title: doc?.title || '(eliminado)',
+              summary: doc?.summary || '',
+              categorySlug: doc?.categorySlug,
+              publishedDate: doc?.publishedDate,
+              targetStatus,
+              isTargetAvailable,
+              isVisibleOnHome: isTargetAvailable && targetStatus === 'publicado',
+              sortOrder: h.sortOrder,
+              isFeatured: h.isFeatured,
+              updatedAt: h.updatedAt,
+            };
+          }
+          const news = newsStore.get(h.targetId);
+          const isTargetAvailable = Boolean(news);
+          const targetStatus = news?.status ?? null;
+          return {
+            _id: h._id,
+            targetType: 'news',
+            targetId: h.targetId,
+            title: news?.title || '(eliminada)',
+            summary: news?.summary || '',
+            sourceName: news?.sourceName,
+            publishedDate: news?.publishedDate,
+            targetStatus,
+            isTargetAvailable,
+            isVisibleOnHome: isTargetAvailable && targetStatus === 'publicado',
+            sortOrder: h.sortOrder,
+            isFeatured: h.isFeatured,
+            updatedAt: h.updatedAt,
+          };
+        });
+    },
+    async listAvailableHomeHighlightCandidates({ sessionToken }) {
+      assert.ok(activeSessions.has(sessionToken));
+      const existingDocIds = new Set(
+        highlightsStore.filter((h) => h.targetType === 'document').map((h) => h.targetId)
+      );
+      const existingNewsIds = new Set(
+        highlightsStore.filter((h) => h.targetType === 'news').map((h) => h.targetId)
+      );
+      return {
+        documents: Array.from(docsStore.values())
+          .filter((d) => d.status === 'publicado' && d._id && !existingDocIds.has(d._id))
+          .map((d) => ({
+            targetType: 'document' as const,
+            targetId: d._id!,
+            title: d.title,
+            categorySlug: d.categorySlug,
+            publishedDate: d.publishedDate,
+          })),
+        news: Array.from(newsStore.values())
+          .filter((n) => n.status === 'publicado' && !existingNewsIds.has(n._id))
+          .map((n) => ({
+            targetType: 'news' as const,
+            targetId: n._id,
+            title: n.title,
+            sourceName: n.sourceName,
+            publishedDate: n.publishedDate,
+          })),
+      };
+    },
+    async addHomeHighlight(args) {
+      const { sessionToken, operationGrant, ...rest } = args;
+      await verifyAndConsumeGrant(
+        sessionToken,
+        'adminHomeHighlights:addHomeHighlight',
+        operationGrant,
+        rest
+      );
+      const targetId =
+        args.targetType === 'document' ? args.documentId || '' : args.newsId || '';
+      assert.ok(targetId, 'targetId obligatorio');
+      if (highlightsStore.some((h) => h.targetType === args.targetType && h.targetId === targetId)) {
+        throw new Error('DUPLICATE_HIGHLIGHT');
+      }
+      if (args.targetType === 'document') {
+        const doc = docsStore.get(targetId);
+        if (!doc || doc.status !== 'publicado') {
+          throw new Error('TARGET_NOT_PUBLISHED');
+        }
+      } else {
+        const news = newsStore.get(targetId);
+        if (!news || news.status !== 'publicado') {
+          throw new Error('TARGET_NOT_PUBLISHED');
+        }
+      }
+      if (args.setAsFeatured) {
+        for (const h of highlightsStore) h.isFeatured = false;
+      }
+      const highlightId = `hl-${highlightsStore.length + 1}`;
+      highlightsStore.push({
+        _id: highlightId,
+        targetType: args.targetType,
+        targetId,
+        sortOrder: highlightsStore.length + 1,
+        isFeatured: Boolean(args.setAsFeatured),
+        updatedAt: Date.now(),
+      });
+      return { id: highlightId };
+    },
+    async reorderHomeHighlights(args) {
+      await verifyAndConsumeGrant(
+        args.sessionToken,
+        'adminHomeHighlights:reorderHomeHighlights',
+        args.operationGrant,
+        { orderedIds: args.orderedIds }
+      );
+      args.orderedIds.forEach((id, idx) => {
+        const found = highlightsStore.find((h) => h._id === id);
+        if (found) {
+          found.sortOrder = idx + 1;
+          found.updatedAt = Date.now();
+        }
+      });
+      return { updated: args.orderedIds.length };
+    },
+    async setFeaturedHomeHighlight(args) {
+      await verifyAndConsumeGrant(
+        args.sessionToken,
+        'adminHomeHighlights:setFeaturedHomeHighlight',
+        args.operationGrant,
+        { highlightId: args.highlightId, isFeatured: args.isFeatured }
+      );
+      const target = highlightsStore.find((h) => h._id === args.highlightId);
+      assert.ok(target);
+      if (args.isFeatured) {
+        const isPublished =
+          target.targetType === 'document'
+            ? docsStore.get(target.targetId)?.status === 'publicado'
+            : newsStore.get(target.targetId)?.status === 'publicado';
+        if (!isPublished) {
+          throw new Error('TARGET_NOT_PUBLISHED');
+        }
+        for (const h of highlightsStore) h.isFeatured = false;
+        target.isFeatured = true;
+      } else {
+        target.isFeatured = false;
+      }
+      return { id: args.highlightId, isFeatured: target.isFeatured };
+    },
+    async removeHomeHighlight(args) {
+      await verifyAndConsumeGrant(
+        args.sessionToken,
+        'adminHomeHighlights:removeHomeHighlight',
+        args.operationGrant,
+        { highlightId: args.highlightId }
+      );
+      const idx = highlightsStore.findIndex((h) => h._id === args.highlightId);
+      assert.ok(idx >= 0);
+      highlightsStore.splice(idx, 1);
+      return { removed: true };
     },
     async invokeHomeHighlightMutation<TResult = unknown>(
       operation: `adminHomeHighlights:${string}`,
@@ -1424,6 +1891,176 @@ async function runFullDeviceAuthAndEditorialMockTests() {
     0
   );
 
+  // 10. Edición de metadatos (sin duplicar) + nueva versión en borrador (sin alterar publicada)
+  const docsCountBeforeEdit = docsStore.size;
+  const editMeta = {
+    ...metadata,
+    categorySlug: 'discursos',
+    title: 'Discurso de clausura reubicado',
+    author: 'Raúl Castro Ruz',
+    tagsText: 'orador:raul-castro-ruz',
+    sortOrderText: '5',
+  };
+  const updatePayload = buildUpdateDocumentPayload({
+    sessionToken: sessPwd.sessionToken,
+    documentId: draft.documentId,
+    metadata: editMeta,
+    status: 'publicado',
+  });
+  await deviceAuth2.authorizedUpdateDocument(updatePayload);
+  assert.equal(docsStore.size, docsCountBeforeEdit, 'No debe duplicar el documento al editar metadatos');
+  assert.equal(docsStore.get(draft.documentId)?.categorySlug, 'discursos');
+  assert.equal(docsStore.get(draft.documentId)?.author, 'Raúl Castro Ruz');
+
+  const newVer = await deviceAuth2.authorizedAddDocumentVersion({
+    sessionToken: sessPwd.sessionToken,
+    documentId: draft.documentId,
+    versionLabel: 'v2.0',
+    effectiveDate: '2026-01-10',
+    changeNote: 'Revisión editorial en nueva versión',
+    status: 'borrador',
+    setAsCurrent: false,
+  });
+  await deviceAuth2.authorizedUpsertSection({
+    sessionToken: sessPwd.sessionToken,
+    documentId: draft.documentId,
+    versionId: newVer.versionId,
+    orderIndex: 0,
+    heading: 'ARTÍCULO 1',
+    body: 'Texto revisado en borrador v2.0 sin alterar la versión publicada.',
+    hierarchyLevel: 'article',
+  });
+  // La versión publicada anterior sigue siendo la vigente
+  const docAfterNewDraft = docsStore.get(draft.documentId);
+  assert.equal(docAfterNewDraft?.currentVersionId, draft.versionId);
+  const v2Sections = await mockBackend.listSectionsByVersion({
+    sessionToken: sessPwd.sessionToken,
+    documentId: draft.documentId,
+    versionId: newVer.versionId,
+  });
+  assert.equal(v2Sections.length, 1);
+  assert.ok(v2Sections[0].body.includes('v2.0'));
+
+  // 11. Retratos de oradores (subir + listar + eliminar)
+  const portraitUrl = await deviceAuth2.authorizedGenerateAuthorPortraitUploadUrl({
+    sessionToken: sessPwd.sessionToken,
+    mimeType: 'image/webp',
+    sizeBytes: 2048,
+  });
+  const portraitStorageId = await mockBackend.uploadBinaryFile(
+    portraitUrl,
+    new Uint8Array([1, 2, 3, 4]),
+    'image/webp'
+  );
+  await deviceAuth2.authorizedUpsertAuthorPortrait({
+    sessionToken: sessPwd.sessionToken,
+    speakerId: 'raul-castro-ruz',
+    imageStorageId: portraitStorageId,
+    imageAlt: 'Retrato de Raúl Castro Ruz',
+    imageCredit: 'Archivo oficial',
+    mimeType: 'image/webp',
+    sizeBytes: 2048,
+  });
+  const portraitsAfterUpload = await mockBackend.listAuthorPortraits({
+    sessionToken: sessPwd.sessionToken,
+  });
+  const raulPortrait = portraitsAfterUpload.find((p) => p.speakerId === 'raul-castro-ruz');
+  assert.equal(raulPortrait?.hasPortrait, true);
+  assert.equal(raulPortrait?.imageCredit, 'Archivo oficial');
+
+  await deviceAuth2.authorizedRemoveAuthorPortrait({
+    sessionToken: sessPwd.sessionToken,
+    speakerId: 'raul-castro-ruz',
+  });
+  const portraitsAfterRemove = await mockBackend.listAuthorPortraits({
+    sessionToken: sessPwd.sessionToken,
+  });
+  assert.equal(
+    portraitsAfterRemove.find((p) => p.speakerId === 'raul-castro-ruz')?.hasPortrait,
+    false
+  );
+
+  // 12. Novedades de Inicio (candidatos publicados únicamente, orden, único destacado, ocultos si se despublican, quitar sin borrar)
+  const cands = await mockBackend.listAvailableHomeHighlightCandidates({
+    sessionToken: sessPwd.sessionToken,
+  });
+  assert.ok(cands.documents.some((d) => d.targetId === draft.documentId));
+  assert.equal(cands.news.length, 1);
+  assert.equal(cands.news[0].targetId, 'news-pub-1');
+  assert.ok(!cands.news.some((n) => n.targetId === 'news-draft-1'));
+
+  // Rechazar noticia borrador
+  await assert.rejects(
+    () =>
+      deviceAuth2.authorizedAddHomeHighlight({
+        sessionToken: sessPwd.sessionToken,
+        targetType: 'news',
+        newsId: 'news-draft-1',
+      }),
+    /TARGET_NOT_PUBLISHED/
+  );
+
+  const hlDoc = await deviceAuth2.authorizedAddHomeHighlight({
+    sessionToken: sessPwd.sessionToken,
+    targetType: 'document',
+    documentId: draft.documentId,
+    setAsFeatured: true,
+  });
+  const hlNews = await deviceAuth2.authorizedAddHomeHighlight({
+    sessionToken: sessPwd.sessionToken,
+    targetType: 'news',
+    newsId: 'news-pub-1',
+    setAsFeatured: false,
+  });
+  // Duplicado bloqueado
+  await assert.rejects(
+    () =>
+      deviceAuth2.authorizedAddHomeHighlight({
+        sessionToken: sessPwd.sessionToken,
+        targetType: 'news',
+        newsId: 'news-pub-1',
+      }),
+    /DUPLICATE_HIGHLIGHT/
+  );
+
+  // Reordenar y cambiar único destacado
+  await deviceAuth2.authorizedReorderHomeHighlights({
+    sessionToken: sessPwd.sessionToken,
+    orderedIds: [hlNews.id, hlDoc.id],
+  });
+  await deviceAuth2.authorizedSetFeaturedHomeHighlight({
+    sessionToken: sessPwd.sessionToken,
+    highlightId: hlNews.id,
+    isFeatured: true,
+  });
+  const listedHl = await mockBackend.listHomeHighlights({
+    sessionToken: sessPwd.sessionToken,
+  });
+  assert.equal(listedHl.length, 2);
+  assert.equal(listedHl[0]._id, hlNews.id);
+  assert.equal(listedHl[0].isFeatured, true);
+  assert.equal(listedHl[1].isFeatured, false);
+
+  // Si se archiva el documento, sigue en admin para limpieza pero oculto en móvil
+  await deviceAuth2.authorizedSetDocumentStatus({
+    sessionToken: sessPwd.sessionToken,
+    documentId: draft.documentId,
+    status: 'archivado',
+  });
+  const listedAfterArchive = await mockBackend.listHomeHighlights({
+    sessionToken: sessPwd.sessionToken,
+  });
+  const archivedHl = listedAfterArchive.find((h) => h._id === hlDoc.id);
+  assert.equal(archivedHl?.isVisibleOnHome, false);
+  assert.equal(archivedHl?.targetStatus, 'archivado');
+
+  // Quitar de Novedades no elimina el documento original
+  await deviceAuth2.authorizedRemoveHomeHighlight({
+    sessionToken: sessPwd.sessionToken,
+    highlightId: hlDoc.id,
+  });
+  assert.ok(docsStore.has(draft.documentId));
+
   // Cada grant es único y jamás se reutilizó
   assert.equal(new Set(usedGrantsLog).size, usedGrantsLog.length);
   assert.ok(
@@ -1439,10 +2076,28 @@ async function runFullDeviceAuthAndEditorialMockTests() {
     capturedOperations.some((op) => op.operation === 'adminCatalog:importDocumentWithSections')
   );
   assert.ok(
-    capturedOperations.some((op) => op.operation === 'adminCatalog:publishVersion')
+    capturedOperations.some((op) => op.operation === 'adminCatalog:updateDocument')
   );
   assert.ok(
-    capturedOperations.some((op) => op.operation === 'adminHomeHighlights:setOrder')
+    capturedOperations.some((op) => op.operation === 'adminCatalog:addDocumentVersion')
+  );
+  assert.ok(
+    capturedOperations.some((op) => op.operation === 'adminCatalog:upsertSection')
+  );
+  assert.ok(
+    capturedOperations.some((op) => op.operation === 'adminCatalog:upsertAuthorPortrait')
+  );
+  assert.ok(
+    capturedOperations.some((op) => op.operation === 'adminHomeHighlights:addHomeHighlight')
+  );
+  assert.ok(
+    capturedOperations.some((op) => op.operation === 'adminHomeHighlights:reorderHomeHighlights')
+  );
+  assert.ok(
+    capturedOperations.some((op) => op.operation === 'adminHomeHighlights:setFeaturedHomeHighlight')
+  );
+  assert.ok(
+    capturedOperations.some((op) => op.operation === 'adminCatalog:publishVersion')
   );
 
   // Duplicado sigue bloqueado
@@ -1617,6 +2272,348 @@ function runPwaAndVercelConfigTests() {
   console.log('PASS pwa_and_vercel_tests');
 }
 
+function runEditorialClassifierAndStructureTests() {
+  // 1. Clasificador BibliotecaClassifier: jamás sugiere "Normativa" ni infiere legislationStatus
+  const leySample = parseDocumentText(
+    'LEY No. 162 DE COMUNICACIÓN SOCIAL\n\nARTÍCULO 1. La presente Ley establece las normas generales.',
+    'ley-162-comunicacion.txt'
+  );
+  assert.equal(leySample.suggestedCategorySlug, 'legislacion');
+  assert.equal(leySample.suggestedDocumentType, 'Ley');
+  assert.notEqual(leySample.suggestedDocumentType, 'Normativa');
+  const leyMeta = buildInitialMetadata(leySample);
+  assert.equal(leyMeta.legislationStatus, '');
+
+  const dlSample = classifyEditorialDocument({
+    fileName: 'decreto-ley-88.txt',
+    title: 'Decreto-Ley No. 88 sobre Mipymes',
+    sampleText: 'DECRETO-LEY No. 88\nARTÍCULO 1. Regula la creación de actores económicos.',
+  });
+  assert.equal(dlSample.suggestedCategorySlug, 'legislacion');
+  assert.equal(dlSample.suggestedDocumentType, 'Decreto-Ley');
+
+  const decSample = classifyEditorialDocument({
+    fileName: 'decreto-107.txt',
+    title: 'Decreto No. 107 del Consejo de Ministros',
+    sampleText: 'DECRETO No. 107\nARTÍCULO 1. Aprobar el reglamento.',
+  });
+  assert.equal(decSample.suggestedCategorySlug, 'legislacion');
+  assert.equal(decSample.suggestedDocumentType, 'Decreto');
+
+  const resSample = classifyEditorialDocument({
+    fileName: 'resolucion-45.txt',
+    title: 'Resolución No. 45 del Ministerio de Finanzas',
+    sampleText: 'RESOLUCIÓN No. 45\nPRIMERO: Establecer el procedimiento.',
+  });
+  assert.equal(resSample.suggestedCategorySlug, 'legislacion');
+  assert.equal(resSample.suggestedDocumentType, 'Resolución');
+
+  // Ley de reforma constitucional jamás se clasifica como Constitución y se bloquea si se fuerza
+  assert.equal(isConstitutionReformText('Ley de Reforma Constitucional de 2002'), true);
+  const reformClass = classifyEditorialDocument({
+    fileName: 'ley-reforma-constitucional.txt',
+    title: 'Ley de Reforma Constitucional',
+    sampleText: 'LEY DE REFORMA CONSTITUCIONAL\nARTÍCULO 1. Se modifica la Constitución.',
+  });
+  assert.equal(reformClass.suggestedCategorySlug, 'legislacion');
+  assert.equal(reformClass.suggestedDocumentType, 'Ley');
+  assert.ok(!reformClass.suggestedTags.includes(CONSTITUTION_CANONICAL_TAG));
+
+  const badReformCheck = validateEditableMetadata(
+    {
+      ...leyMeta,
+      categorySlug: 'legislacion',
+      title: 'Ley de Reforma Constitucional',
+      documentType: 'Constitución',
+      tagsText: CONSTITUTION_CANONICAL_TAG,
+    },
+    [...ALLOWED_CATEGORY_SLUGS]
+  );
+  assert.ok(badReformCheck.errors.some((e) => e.includes('reforma constitucional')));
+
+  // Congresos I–VIII y Plenos
+  const congClass = classifyEditorialDocument({
+    fileName: 'viii-congreso-informe.txt',
+    title: 'Informe Central al VIII Congreso del Partido Comunista de Cuba',
+    sampleText: 'VIII Congreso del Partido Comunista de Cuba.',
+  });
+  assert.equal(congClass.suggestedCategorySlug, 'congresos_y_plenos');
+  assert.equal(congClass.suggestedCongressOrPlenum, 'VIII Congreso');
+  assert.equal(
+    buildPlenumDisplayString({
+      plenumName: 'X Pleno',
+      congress: 'VIII Congreso',
+      year: '2025',
+    }),
+    'X Pleno · VIII Congreso (2025)'
+  );
+
+  // Discursos: 3 oradores exactos + tag orador:<slug>
+  const speechClass = classifyEditorialDocument({
+    fileName: 'discurso-diaz-canel.txt',
+    title: 'Discurso pronunciado por Miguel Díaz-Canel Bermúdez en la clausura',
+    sampleText: 'Discurso de Miguel Díaz-Canel Bermúdez ante el Pleno.',
+  });
+  assert.equal(speechClass.suggestedCategorySlug, 'discursos');
+  assert.equal(speechClass.suggestedAuthor, 'Miguel Díaz-Canel Bermúdez');
+  assert.ok(speechClass.suggestedTags.includes('orador:miguel-diaz-canel-bermudez'));
+
+  const syncedTags = syncCanonicalTagsForChange({
+    currentTagsText: 'orador:fidel-castro-ruz, historico',
+    categorySlug: 'discursos',
+    author: 'Raúl Castro Ruz',
+  });
+  assert.ok(syncedTags.includes('orador:raul-castro-ruz'));
+  assert.ok(!syncedTags.includes('orador:fidel-castro-ruz'));
+
+  // Documento ambiguo -> deja categorySlug vacío para selección explícita
+  const ambiguousRes = parseDocumentText(
+    'Nota breve de trabajo interno\n\nTexto general sin marcadores inequívocos de apartado.',
+    'nota-general.txt'
+  );
+  assert.notEqual(ambiguousRes.classificationConfidence, 'unambiguous');
+  assert.equal(buildInitialMetadata(ambiguousRes).categorySlug, '');
+
+  // Destino móvil Constitución (primera tarjeta de Legislación)
+  const constDest = describeMobileDestination({
+    categorySlug: 'legislacion',
+    title: 'Constitución de la República de Cuba',
+    documentType: 'Constitución',
+    tags: [CONSTITUTION_CANONICAL_TAG],
+  });
+  assert.equal(constDest.isConstitutionFeaturedCard, true);
+
+  // 2. Fixture sintético de Constitución (limpieza [Página N], unión de líneas partidas, sin duplicar heading, árbol completo)
+  const synthConstLines = [
+    '[Página 1]',
+    'CONSTITUCIÓN DE LA REPÚBLICA DE CUBA',
+    '',
+    'PREÁMBULO',
+    'PREÁMBULO',
+    'NOSOTROS, el pueblo de Cuba, inspirados en el heroísmo y el patriotismo de quienes lucharon por una',
+    '[Página 2]',
+    'patria libre, independiente y soberana.',
+    '',
+    'TÍTULO I',
+    'FUNDAMENTOS POLÍTICOS',
+    '',
+    'CAPÍTULO I',
+    'PRINCIPIOS FUNDAMENTALES',
+    '',
+    'SECCIÓN PRIMERA',
+    'DEL ESTADO SOCIALISTA',
+    '',
+    'ARTÍCULO 1. Cuba es un Estado socialista de derecho y justicia social.',
+    'a) democrático, independiente y soberano;',
+    'b) organizado con todos y para el bien de todos.',
+    '',
+    'ARTÍCULO 2. El nombre del Estado cubano es República de Cuba.',
+    '',
+    'TÍTULO II',
+    'DERECHOS Y DEBERES',
+    '',
+    'ARTÍCULO 3. En la República de Cuba la soberanía reside intransferiblemente en el pueblo.',
+    '',
+    'DISPOSICIONES ESPECIALES',
+    'ÚNICA: Disposición especial sintética de prueba.',
+    '',
+    'DISPOSICIONES TRANSITORIAS',
+    'PRIMERA: Disposición transitoria sintética.',
+    '',
+    'DISPOSICIONES FINALES',
+    'PRIMERA: La presente Constitución entra en vigor al publicarse.',
+  ].join('\n');
+
+  const synthConst = parseDocumentText(
+    synthConstLines,
+    'constitucion-republica-cuba.txt'
+  );
+  assert.equal(synthConst.suggestedCategorySlug, 'legislacion');
+  assert.equal(synthConst.suggestedDocumentType, 'Constitución');
+  assert.ok(synthConst.suggestedTags?.includes(CONSTITUTION_CANONICAL_TAG));
+  assert.equal(synthConst.structuralProfile, 'constitution');
+  assert.ok((synthConst.pageMarkersRemoved ?? 0) >= 2);
+  assert.ok(synthConst.sections.every((s) => !s.body.includes('[Página')));
+
+  // Verifica que el preámbulo unificó la frase partida y no duplicó encabezado
+  const preambuloSec = synthConst.sections.find((s) => /PREÁMBULO/i.test(s.heading));
+  assert.ok(preambuloSec);
+  assert.ok(!/^PREÁMBULO\b/i.test(preambuloSec.body.trim()));
+  assert.ok(preambuloSec.body.includes('una patria libre'));
+
+  const parsedConst = parseConstitutionFromSections(synthConst.sections);
+  assert.equal(parsedConst.hasPreamble, true);
+  assert.equal(parsedConst.titles.length, 2);
+  assert.equal(parsedConst.allArticles.length, 3);
+  assert.equal(parsedConst.dispositions.especiales.length, 1);
+  assert.equal(parsedConst.dispositions.transitorias.length, 1);
+  assert.equal(parsedConst.dispositions.finales.length, 1);
+  assert.equal(parsedConst.anomalies.length, 0);
+
+  // Fixture sintético Constitución > 250 unidades finas -> auto-agrupa <= 250 secciones sin perder artículos
+  const bigConstChunks: string[] = [
+    'CONSTITUCIÓN DE LA REPÚBLICA DE CUBA',
+    '',
+    'PREÁMBULO',
+    'Preámbulo de prueba de Constitución extensa.',
+  ];
+  let artNum = 1;
+  for (let t = 1; t <= 10; t += 1) {
+    bigConstChunks.push(`\nTÍTULO ${t}\nMATERIA SINTÉTICA ${t}`);
+    for (let a = 0; a < 26; a += 1) {
+      bigConstChunks.push(`\nARTÍCULO ${artNum}. Texto íntegro del artículo ${artNum}.`);
+      artNum += 1;
+    }
+  }
+  const bigConst = parseDocumentText(
+    bigConstChunks.join('\n'),
+    'constitucion-extensa.txt'
+  );
+  assert.ok(bigConst.sections.length <= LIMITS.MAX_SECTIONS_PER_VERSION);
+  assert.equal(bigConst.issues.filter((i) => i.level === 'error').length, 0);
+  const bigConstParsed = parseConstitutionFromSections(bigConst.sections);
+  assert.equal(bigConstParsed.allArticles.length, 260);
+  assert.equal(bigConstParsed.anomalies.length, 0);
+
+  // 3. Fixture sintético de Transformaciones (23 ejes en 1 documento maestro, incluyendo Eje 5, # y 11.1)
+  const axesBlocks: string[] = [
+    'TRANSFORMACIONES ECONÓMICAS Y SOCIALES — 23 EJES Y 176 MEDIDAS',
+    '',
+  ];
+  for (let n = 1; n <= 23; n += 1) {
+    const axisHeader =
+      n === 5
+        ? `Eje 5. Transformación del sistema empresarial estatal`
+        : n % 2 === 0
+          ? `Eje ${n}. Prioridad estratégica ${n}`
+          : `Eje temático ${n}. Prioridad estratégica ${n}`;
+    axesBlocks.push(`[Página ${n}]`);
+    axesBlocks.push(axisHeader);
+    axesBlocks.push(axisHeader); // Duplicado intencional para comprobar deduplicación
+    if (n === 11) {
+      axesBlocks.push('11.1 Subgrupo institucional de finanzas');
+      axesBlocks.push('Transformación 1. Fortalecer la disciplina fiscal.');
+      axesBlocks.push('a) Revisar el presupuesto local;');
+      axesBlocks.push('• Publicar informes trimestrales.');
+    } else if (n === 5) {
+      axesBlocks.push('# Subgrupo de autonomía empresarial');
+      axesBlocks.push('1. Ampliar la autonomía financiera de la empresa');
+      axesBlocks.push('estatal socialista.');
+      axesBlocks.push('2. Reducir estructuras intermedias.');
+    } else {
+      axesBlocks.push(`Transformación 1. Medida concreta del eje ${n}.`);
+      axesBlocks.push(`Transformación 2. Segunda medida del eje ${n}.`);
+    }
+    axesBlocks.push('');
+  }
+
+  const fullTransf = parseDocumentText(
+    axesBlocks.join('\n'),
+    'transformaciones-23-ejes.txt'
+  );
+  assert.equal(
+    fullTransf.suggestedCategorySlug,
+    'transformaciones_economicas_sociales'
+  );
+  assert.equal(fullTransf.structuralProfile, 'transformations');
+  for (const tag of TRANSFORMACIONES_CANONICAL_TAGS) {
+    assert.ok(fullTransf.suggestedTags?.includes(tag));
+  }
+  assert.ok(fullTransf.sections.every((s) => !s.body.includes('[Página')));
+
+  const parsedAxes = parseTransformationAxesFromSections(fullTransf.sections);
+  assert.equal(parsedAxes.axes.length, 23);
+  assert.equal(parsedAxes.stats.missingAxisNumbers.length, 0);
+  assert.equal(parsedAxes.anomalies.length, 0);
+  const axis5 = parsedAxes.axes.find((a) => a.number === 5);
+  assert.ok(axis5, 'Debe detectar explícitamente Eje 5');
+  assert.equal(axis5.transformations.length, 2);
+  assert.equal(axis5.subgroups.length, 1);
+  const axis11 = parsedAxes.axes.find((a) => a.number === 11);
+  assert.ok(axis11);
+  assert.equal(axis11.subgroups.length, 1);
+  assert.ok(
+    axis11.transformations[0].incisos.length +
+      axis11.transformations[0].bullets.length >=
+      2
+  );
+
+  // Fixture parcial (faltan Eje 5 y Eje 19): no inventa ejes; permite borrador con alerta; bloquea publicar hasta confirmar revisión
+  const partialSections = fullTransf.sections.filter(
+    (s) => !/^Eje\s+(?:temático\s+)?(?:5|19)\b/i.test(s.heading)
+  );
+  const partialRecalc = recalculateParsedSections(
+    partialSections,
+    'transformations'
+  );
+  const partialParse = {
+    ...fullTransf,
+    sections: partialRecalc.sections,
+    issues: partialRecalc.issues,
+    normalizedContent: partialRecalc.normalizedContent,
+    totalBytes: partialRecalc.totalBytes,
+  };
+  const partialAxes = parseTransformationAxesFromSections(partialParse.sections);
+  assert.equal(partialAxes.axes.length, 21);
+  assert.deepEqual(partialAxes.stats.missingAxisNumbers, [5, 19]);
+
+  const partialMeta = buildInitialMetadata(partialParse);
+  const partialCheck = validateMetadataAndParse(
+    {
+      metadata: partialMeta,
+      parseResult: partialParse,
+      fileSizeBytes: partialParse.totalBytes,
+    },
+    [...ALLOWED_CATEGORY_SLUGS],
+    LIMITS
+  );
+  assert.equal(partialCheck.errors.length, 0, 'Borrador con ejes faltantes debe permitirse');
+  assert.ok(partialCheck.structuralWarnings.length > 0);
+
+  const partialQueueItem: QueueItem = {
+    localId: 'partial-transf',
+    fileName: 'transformaciones-parcial.txt',
+    fileSizeBytes: partialParse.totalBytes,
+    parseResult: partialParse,
+    metadata: partialMeta,
+    metadataSource: 'auto_suggested',
+    manifestMatched: false,
+    duplicateCheckState: 'checked',
+    duplicateResult: { isDuplicate: false, matches: [] },
+    selected: true,
+    structuralReviewConfirmed: false,
+    operationStatus: 'listo',
+    validationErrors: partialCheck.errors,
+    validationWarnings: partialCheck.warnings,
+  };
+  assert.equal(isItemEligibleForSelection(partialQueueItem), true);
+  assert.equal(hasUnconfirmedStructuralWarnings(partialQueueItem), true);
+  assert.equal(isItemEligibleForPublish(partialQueueItem), false);
+  assert.equal(
+    isItemEligibleForPublish({
+      ...partialQueueItem,
+      structuralReviewConfirmed: true,
+    }),
+    true
+  );
+
+  // Utilidades de limpieza de líneas y deduplicación de headings
+  const cleaned = cleanDocumentLinesForAndroid(
+    '[Página 1]\nLínea partida con guion-\n[Página 2]\nnado correctamente.'
+  );
+  const cleanedText = cleaned.lines.map((l) => l.text).join('\n');
+  assert.equal(cleaned.pageMarkersRemoved, 2);
+  assert.ok(cleanedText.includes('guionnado') || cleanedText.includes('guion-'));
+  assert.equal(
+    stripDuplicatedHeadingFromBody('Eje 5. Empresa', 'Eje 5. Empresa\nCuerpo real.'),
+    'Cuerpo real.'
+  );
+
+  console.log(
+    `PASS editorial_classifier_and_structure_tests (constitution_articles=${bigConstParsed.allArticles.length}, axes=${parsedAxes.axes.length}/23, partial_missing=${partialAxes.stats.missingAxisNumbers.join(',')})`
+  );
+}
+
 async function runLiveReadOnlyChecks() {
   const realClient = createConvexComunDocClient(CONVEX_DEPLOYMENT_URL);
   const categories = await realClient.checkPublicConnection();
@@ -1625,10 +2622,78 @@ async function runLiveReadOnlyChecks() {
     store: createMemoryDeviceStore(),
   });
   const gate = await deviceAuth.checkSecurityGate('https://admin.comundoc.org');
-  assert.equal(gate.allowed, false, 'Producción aún no debe habilitar acceso hasta desplegar DeviceAuth');
+  assert.equal(gate.allowed, false, 'Origen no autorizado no debe pasar el security gate');
   console.log(
     `PASS live_readonly_checks url=${CONVEX_DEPLOYMENT_URL} public_categories=${categories.length} device_gate_allowed=${gate.allowed} gate_reason=${gate.reason}`
   );
+}
+
+function runEditorialRedesignIntegrityTests() {
+  const root = process.cwd();
+  const indexHtml = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  const mainTsx = fs.readFileSync(path.join(root, 'src', 'main.tsx'), 'utf8');
+  const appTsx = fs.readFileSync(path.join(root, 'src', 'App.tsx'), 'utf8');
+  const indexCss = fs.readFileSync(path.join(root, 'src', 'index.css'), 'utf8');
+  const catalogTsx = fs.readFileSync(
+    path.join(root, 'src', 'components', 'CatalogView.tsx'),
+    'utf8'
+  );
+
+  // Aislamiento estricto: el bundle productivo jamás importa fixtures ni rutas bypass
+  for (const [label, content] of [
+    ['index.html', indexHtml],
+    ['src/main.tsx', mainTsx],
+    ['src/App.tsx', appTsx],
+  ] as const) {
+    assert.ok(
+      !content.includes('visual-harness'),
+      `${label} no debe referenciar scripts/visual-harness`
+    );
+    assert.ok(
+      !content.includes('synthetic-local-fixture-only'),
+      `${label} no debe contener fixtures sintéticos`
+    );
+    assert.ok(
+      !content.includes('fonts.googleapis.com') &&
+        !content.includes('fonts.gstatic.com'),
+      `${label} no debe cargar fuentes externas`
+    );
+  }
+
+  // Seguridad de acceso intacta: CoverScreen + LoginView antes del panel privado
+  assert.ok(appTsx.includes('<CoverScreen'), 'CoverScreen debe permanecer activo');
+  assert.ok(appTsx.includes('<LoginView'), 'LoginView debe permanecer activo');
+  assert.ok(appTsx.includes('<AdminShell'), 'AdminShell editorial debe estar montado');
+  assert.ok(
+    appTsx.includes('<AdminHomeView'),
+    'AdminHomeView debe ser el Inicio del panel autenticado'
+  );
+  assert.ok(
+    appTsx.includes("useState<AppSection>('dashboard')"),
+    'La vista inicial tras autenticar debe ser Inicio del panel (dashboard)'
+  );
+  assert.ok(
+    appTsx.includes('change_document_status'),
+    'Cambiar estado de publicación debe pasar por confirmación explícita'
+  );
+
+  // Paleta institucional ComunDoc y cero modo oscuro automático
+  assert.ok(indexCss.includes('#faf8f4') || indexCss.includes('#FAF8F4'));
+  assert.ok(indexCss.includes('#0c3168') || indexCss.includes('#0C3168'));
+  assert.ok(indexCss.includes('#c9363f') || indexCss.includes('#C9363F'));
+  assert.ok(indexCss.includes('.font-editorial'));
+
+  // Edición de metadatos sin despublicar por accidente
+  assert.ok(
+    catalogTsx.includes('onRequestSetDocumentStatus'),
+    'CatalogView debe exigir confirmación explícita para cambios de estado'
+  );
+  assert.ok(
+    catalogTsx.includes('status: preservedStatus'),
+    'Guardar metadatos debe conservar intacto el estado actual del documento'
+  );
+
+  console.log('PASS editorial_redesign_integrity_tests');
 }
 
 async function main() {
@@ -1637,6 +2702,8 @@ async function main() {
   runOriginPolicyTests();
   await runCryptoAndCanonicalTests();
   runParserTests();
+  runEditorialClassifierAndStructureTests();
+  runEditorialRedesignIntegrityTests();
   await runFullDeviceAuthAndEditorialMockTests();
   runPwaAndVercelConfigTests();
   // Verificar manejo de ConvexError real (.data.code y .data.message)

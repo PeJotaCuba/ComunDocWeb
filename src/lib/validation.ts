@@ -1,9 +1,24 @@
-import type {
-  EditableDocumentMetadata,
-  ImportDocumentArgs,
-  LegislationStatus,
-  QueueItem,
+import {
+  LIMITS,
+  type DocumentSectionInput,
+  type DocumentStatus,
+  type EditableDocumentMetadata,
+  type ImportDocumentArgs,
+  type LegislationStatus,
+  type QueueItem,
+  type UpdateDocumentArgs,
 } from '../types/comundoc.ts';
+import {
+  parseConstitutionFromSections,
+  parseTransformationAxesFromSections,
+} from './androidStructureParsers.ts';
+import {
+  CONSTITUTION_CANONICAL_TAG,
+  describeMobileDestination,
+  isConstitutionReformText,
+  normalizeEditorialText,
+  resolveStructuralProfileForMetadata,
+} from './editorialClassifier.ts';
 
 const VALID_LEGISLATION_STATUS = new Set<LegislationStatus>([
   'vigente',
@@ -43,7 +58,7 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function formatDateTime(timestamp?: number): string {
+export function formatDateTime(timestamp?: number | null): string {
   if (!timestamp || !Number.isFinite(timestamp)) return '—';
   try {
     return new Intl.DateTimeFormat('es-ES', {
@@ -71,13 +86,16 @@ export function getVersionId(version: {
   return version.versionId ?? version._id ?? version.id ?? '';
 }
 
-export function getCategoryLabel(slug: string | undefined, categories: Array<{ slug: string; name?: string; title?: string }>): string {
+export function getCategoryLabel(
+  slug: string | undefined,
+  categories: Array<{ slug: string; name?: string; title?: string }>
+): string {
   if (!slug) return 'Sin categoría';
   const match = categories.find((cat) => cat.slug === slug);
   return match?.name || match?.title || slug;
 }
 
-export function statusLabel(status?: string): string {
+export function statusLabel(status?: string | null): string {
   switch (status) {
     case 'borrador':
       return 'Borrador';
@@ -104,20 +122,50 @@ export function parseTagsText(tagsText: string): string[] {
   return result;
 }
 
-export function validateMetadataAndParse(
-  item: Pick<QueueItem, 'metadata' | 'parseResult' | 'fileSizeBytes'>,
+const STRUCTURAL_ANOMALY_CODES = new Set([
+  'CONSTITUTION_DUPLICATE_ARTICLES',
+  'CONSTITUTION_OUT_OF_ORDER_ARTICLE',
+  'CONSTITUTION_ARTICLE_GAPS',
+  'CONSTITUTION_MISSING_PREAMBLE',
+  'CONSTITUTION_MISSING_TITLES',
+  'CONSTITUTION_NO_ARTICLES',
+  'TRANSFORMACIONES_MISSING_AXES',
+  'TRANSFORMACIONES_DUPLICATE_AXES',
+  'TRANSFORMACIONES_EMPTY_AXES',
+  'DUPLICATED_HEADING_IN_BODY',
+]);
+
+export function getStructuralWarningsForSections(
+  sections: readonly DocumentSectionInput[],
+  metadata: Pick<
+    EditableDocumentMetadata,
+    'categorySlug' | 'documentType' | 'title' | 'tagsText'
+  >,
+  detectedProfile?: 'constitution' | 'transformations' | 'generic'
+): string[] {
+  const profile = resolveStructuralProfileForMetadata(metadata, detectedProfile);
+  if (sections.length === 0) return [];
+  if (profile === 'constitution') {
+    return parseConstitutionFromSections(sections).anomalies.map((a) => a.message);
+  }
+  if (profile === 'transformations') {
+    return parseTransformationAxesFromSections(sections).anomalies.map(
+      (a) => a.message
+    );
+  }
+  return [];
+}
+
+/**
+ * Valida metadatos editables tanto en importación como al editar un documento existente.
+ */
+export function validateEditableMetadata(
+  metadata: EditableDocumentMetadata,
   allowedCategorySlugs: string[],
-  limits: { MAX_FILE_SIZE_BYTES: number }
+  options?: { requireVersionLabel?: boolean }
 ): { errors: string[]; warnings: string[] } {
   const errors: string[] = [];
   const warnings: string[] = [];
-  const { metadata, parseResult } = item;
-
-  if (item.fileSizeBytes > limits.MAX_FILE_SIZE_BYTES) {
-    errors.push(
-      `El archivo pesa ${formatBytes(item.fileSizeBytes)} y supera el límite máximo de ${formatBytes(limits.MAX_FILE_SIZE_BYTES)}.`
-    );
-  }
 
   if (!metadata.categorySlug.trim()) {
     errors.push('Selecciona una categoría válida del catálogo.');
@@ -125,7 +173,9 @@ export function validateMetadataAndParse(
     allowedCategorySlugs.length > 0 &&
     !allowedCategorySlugs.includes(metadata.categorySlug.trim())
   ) {
-    errors.push(`La categoría "${metadata.categorySlug}" no existe en el catálogo actual del servidor.`);
+    errors.push(
+      `La categoría "${metadata.categorySlug}" no existe en el catálogo actual del servidor.`
+    );
   }
 
   if (!metadata.title.trim()) {
@@ -134,7 +184,7 @@ export function validateMetadataAndParse(
     errors.push('El título supera los 240 caracteres.');
   }
 
-  if (!metadata.versionLabel.trim()) {
+  if (options?.requireVersionLabel !== false && !metadata.versionLabel.trim()) {
     errors.push('La etiqueta de versión es obligatoria (por ejemplo, v1.0).');
   }
 
@@ -163,22 +213,126 @@ export function validateMetadataAndParse(
     }
   }
 
+  // Bloqueo de incompatibilidad: una ley de reforma constitucional jamás debe clasificarse como Constitución
+  const tags = parseTagsText(metadata.tagsText);
+  const hasConstTag = tags.some(
+    (t) => t.toLowerCase() === CONSTITUTION_CANONICAL_TAG
+  );
+  const isConstType =
+    normalizeEditorialText(metadata.documentType) === 'constitucion';
+  if (
+    metadata.categorySlug === 'legislacion' &&
+    isConstitutionReformText(metadata.title) &&
+    (isConstType || hasConstTag)
+  ) {
+    errors.push(
+      'Una ley o disposición de reforma constitucional no debe clasificarse como Constitución ni llevar la etiqueta tipo:constitucion. Usa el subtipo exacto Ley o Decreto-Ley.'
+    );
+  }
+
+  // Advertencias de paridad con el destino móvil (no bloquean guardar borrador)
+  const destination = describeMobileDestination({
+    categorySlug: metadata.categorySlug,
+    title: metadata.title,
+    documentType: metadata.documentType,
+    congressOrPlenum: metadata.congressOrPlenum,
+    legislationStatus: metadata.legislationStatus,
+    author: metadata.author,
+    tags,
+  });
+  for (const w of destination.warnings) {
+    if (!warnings.includes(w)) {
+      warnings.push(w);
+    }
+  }
+
+  return { errors, warnings };
+}
+
+export function validateMetadataAndParse(
+  item: Pick<QueueItem, 'metadata' | 'parseResult' | 'fileSizeBytes'>,
+  allowedCategorySlugs: string[],
+  limits: { MAX_FILE_SIZE_BYTES: number }
+): { errors: string[]; warnings: string[]; structuralWarnings: string[] } {
+  const { metadata, parseResult } = item;
+  const metaCheck = validateEditableMetadata(metadata, allowedCategorySlugs, {
+    requireVersionLabel: true,
+  });
+
+  const errors: string[] = [...metaCheck.errors];
+  const warnings: string[] = [...metaCheck.warnings];
+  const structuralWarnings: string[] = [];
+
+  if (item.fileSizeBytes > limits.MAX_FILE_SIZE_BYTES) {
+    errors.push(
+      `El archivo pesa ${formatBytes(item.fileSizeBytes)} y supera el límite máximo de ${formatBytes(limits.MAX_FILE_SIZE_BYTES)}.`
+    );
+  }
+
   if (parseResult) {
     if (parseResult.sections.length === 0) {
       errors.push('No se detectaron secciones válidas en el texto.');
+    } else if (parseResult.sections.length > LIMITS.MAX_SECTIONS_PER_VERSION) {
+      const alreadyHasTooMany = parseResult.issues.some(
+        (i) => i.code === 'TOO_MANY_SECTIONS'
+      );
+      if (!alreadyHasTooMany) {
+        errors.push(
+          `El documento tiene ${parseResult.sections.length} secciones y supera el límite de ${LIMITS.MAX_SECTIONS_PER_VERSION}.`
+        );
+      }
     }
+
     for (const issue of parseResult.issues) {
       if (issue.level === 'error') {
-        errors.push(issue.message);
+        if (!errors.includes(issue.message)) errors.push(issue.message);
       } else {
-        warnings.push(issue.message);
+        if (!warnings.includes(issue.message)) warnings.push(issue.message);
+        if (
+          STRUCTURAL_ANOMALY_CODES.has(issue.code) &&
+          !structuralWarnings.includes(issue.message)
+        ) {
+          structuralWarnings.push(issue.message);
+        }
       }
+    }
+
+    // Recalcular advertencias estructurales si el perfil activo según metadatos cambió respecto al parseo inicial
+    const liveStructural = getStructuralWarningsForSections(
+      parseResult.sections,
+      metadata,
+      parseResult.structuralProfile
+    );
+    for (const msg of liveStructural) {
+      if (!warnings.includes(msg)) warnings.push(msg);
+      if (!structuralWarnings.includes(msg)) structuralWarnings.push(msg);
     }
   } else {
     errors.push('El archivo todavía no se ha analizado correctamente.');
   }
 
-  return { errors, warnings };
+  return { errors, warnings, structuralWarnings };
+}
+
+/**
+ * Indica si un elemento tiene anomalías estructurales pendientes de confirmación explícita
+ * antes de poder publicarse (guardar como borrador sigue permitido).
+ */
+export function hasUnconfirmedStructuralWarnings(
+  item: Pick<QueueItem, 'parseResult' | 'metadata' | 'structuralReviewConfirmed'>
+): boolean {
+  if (!item.parseResult) return false;
+  if (item.structuralReviewConfirmed) return false;
+  const fromIssues = item.parseResult.issues.some(
+    (i) => i.level === 'warning' && STRUCTURAL_ANOMALY_CODES.has(i.code)
+  );
+  if (fromIssues) return true;
+  const live = getStructuralWarningsForSections(
+    item.parseResult.sections,
+    item.metadata,
+    item.parseResult.structuralProfile
+  );
+  return live.length > 0;
 }
 
 /**
@@ -189,13 +343,15 @@ export function buildImportPayload(params: {
   sessionToken: string;
   metadata: EditableDocumentMetadata;
   sections: ImportDocumentArgs['sections'];
-  status: 'borrador' | 'publicado' | 'archivado';
+  status: DocumentStatus;
   sourceFileStorageId?: string;
   sourceFileName: string;
   sourceFileSizeBytes: number;
   sourceFileSha256?: string;
   contentSha256?: string;
   detectedPageCount?: number;
+  targetDocumentId?: string;
+  allowNewVersionOnDuplicate?: boolean;
 }): ImportDocumentArgs {
   const { metadata } = params;
 
@@ -221,6 +377,13 @@ export function buildImportPayload(params: {
       return cleanSection;
     }),
   };
+
+  if (params.targetDocumentId && params.targetDocumentId.trim()) {
+    payload.targetDocumentId = params.targetDocumentId.trim();
+  }
+  if (params.allowNewVersionOnDuplicate === true) {
+    payload.allowNewVersionOnDuplicate = true;
+  }
 
   const setIfPresent = (
     key: keyof ImportDocumentArgs,
@@ -297,7 +460,10 @@ export function buildImportPayload(params: {
     payload.sourceMimeType = 'text/plain';
   }
 
-  if (Number.isFinite(params.sourceFileSizeBytes) && params.sourceFileSizeBytes >= 0) {
+  if (
+    Number.isFinite(params.sourceFileSizeBytes) &&
+    params.sourceFileSizeBytes >= 0
+  ) {
     payload.sourceFileSizeBytes = params.sourceFileSizeBytes;
   }
 
@@ -309,8 +475,82 @@ export function buildImportPayload(params: {
     payload.contentSha256 = params.contentSha256.trim();
   }
 
-  // Salvaguarda final: nunca enviar null ni undefined en ninguna propiedad
   for (const key of Object.keys(payload) as Array<keyof ImportDocumentArgs>) {
+    if (payload[key] === null || payload[key] === undefined) {
+      delete payload[key];
+    }
+  }
+
+  return payload;
+}
+
+/**
+ * Construye el payload exacto para `adminCatalog:updateDocument` sin duplicar el documento.
+ */
+export function buildUpdateDocumentPayload(params: {
+  sessionToken: string;
+  documentId: string;
+  metadata: EditableDocumentMetadata;
+  status: DocumentStatus;
+}): UpdateDocumentArgs {
+  const { metadata } = params;
+  const payload: UpdateDocumentArgs = {
+    sessionToken: params.sessionToken,
+    documentId: params.documentId,
+    categorySlug: metadata.categorySlug.trim(),
+    title: metadata.title.trim(),
+    status: params.status,
+    tags: parseTagsText(metadata.tagsText),
+  };
+
+  const setIfPresent = (
+    key: keyof UpdateDocumentArgs,
+    value: string | undefined
+  ) => {
+    if (value && value.trim()) {
+      (payload as unknown as Record<string, unknown>)[key] = value.trim();
+    }
+  };
+
+  setIfPresent('subtitle', metadata.subtitle);
+  setIfPresent('summary', metadata.summary);
+  setIfPresent('author', metadata.author);
+  setIfPresent('topic', metadata.topic);
+  setIfPresent('documentCode', metadata.documentCode);
+  setIfPresent('documentType', metadata.documentType);
+  setIfPresent('congressOrPlenum', metadata.congressOrPlenum);
+  setIfPresent('externalKey', metadata.externalKey);
+  setIfPresent('sourceName', metadata.sourceName);
+  setIfPresent('sourceReference', metadata.sourceReference);
+  setIfPresent('publishedDate', metadata.publishedDate);
+
+  if (metadata.sourceUrl.trim() && isSafeHttpUrl(metadata.sourceUrl)) {
+    payload.sourceUrl = metadata.sourceUrl.trim();
+  }
+
+  if (
+    metadata.legislationStatus &&
+    VALID_LEGISLATION_STATUS.has(metadata.legislationStatus)
+  ) {
+    payload.legislationStatus = metadata.legislationStatus;
+  }
+
+  if (metadata.verificationStatus) {
+    payload.verificationStatus = metadata.verificationStatus;
+  }
+
+  if (metadata.reuseAuthorization) {
+    payload.reuseAuthorization = metadata.reuseAuthorization;
+  }
+
+  if (metadata.sortOrderText.trim()) {
+    const sortNum = Number(metadata.sortOrderText.trim());
+    if (Number.isInteger(sortNum)) {
+      payload.sortOrder = sortNum;
+    }
+  }
+
+  for (const key of Object.keys(payload) as Array<keyof UpdateDocumentArgs>) {
     if (payload[key] === null || payload[key] === undefined) {
       delete payload[key];
     }
@@ -326,6 +566,12 @@ export function isItemEligibleForSelection(item: QueueItem): boolean {
   if (item.operationStatus === 'invalido') return false;
   if (item.operationStatus === 'publicado') return false;
   if (item.validationErrors.length > 0) return false;
+  return true;
+}
+
+export function isItemEligibleForPublish(item: QueueItem): boolean {
+  if (!isItemEligibleForSelection(item)) return false;
+  if (hasUnconfirmedStructuralWarnings(item)) return false;
   return true;
 }
 

@@ -49,7 +49,15 @@ export class DeviceAuthError extends Error {
 
 export function detectDeviceAuthErrorCode(error: unknown): DeviceAuthErrorCode {
   if (error instanceof DeviceAuthError) return error.code;
-  const raw = error instanceof Error ? error.message : String(error ?? '');
+  const maybeData =
+    error && typeof error === 'object'
+      ? (error as { data?: unknown }).data
+      : undefined;
+  const dataCode =
+    maybeData && typeof maybeData === 'object'
+      ? String((maybeData as { code?: unknown }).code ?? '')
+      : '';
+  const raw = `${dataCode} ${error instanceof Error ? error.message : String(error ?? '')}`;
   if (raw.includes('ENROLLMENT_REQUIRED')) return 'ENROLLMENT_REQUIRED';
   if (raw.includes('DEVICE_LIMIT_REACHED')) return 'DEVICE_LIMIT_REACHED';
   if (raw.includes('DEVICE_MISMATCH')) return 'DEVICE_MISMATCH';

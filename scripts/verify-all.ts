@@ -11,12 +11,15 @@ import {
   findManifestMatch,
   parseManifestJson,
 } from '../src/lib/manifest.ts';
+import { ConvexError } from 'convex/values';
 import {
   createConvexComunDocClient,
+  extractConvexErrorMessage,
   type ComunDocBackendClient,
 } from '../src/lib/convexClient.ts';
 import {
   createDeviceAuthService,
+  detectDeviceAuthErrorCode,
   DeviceAuthError,
 } from '../src/lib/deviceAuth.ts';
 import {
@@ -1636,6 +1639,21 @@ async function main() {
   runParserTests();
   await runFullDeviceAuthAndEditorialMockTests();
   runPwaAndVercelConfigTests();
+  // Verificar manejo de ConvexError real (.data.code y .data.message)
+  const sampleConvexEnrollError = new ConvexError({
+    code: 'ENROLLMENT_REQUIRED',
+    message: 'ENROLLMENT_REQUIRED: Este navegador aún no está registrado en los dispositivos autorizados.',
+  });
+  assert.equal(detectDeviceAuthErrorCode(sampleConvexEnrollError), 'ENROLLMENT_REQUIRED');
+  assert.equal(
+    extractConvexErrorMessage(sampleConvexEnrollError),
+    'ENROLLMENT_REQUIRED: Este navegador aún no está registrado en los dispositivos autorizados.'
+  );
+  const sampleConvexWrappedError = new Error(
+    '[CONVEX A(adminAuth:signInDevice)] Uncaught ConvexError: {"code":"INVALID_CREDENTIALS","message":"Credenciales inválidas."}\n    at handler (../convex/adminAuth.ts:464:13)'
+  );
+  assert.equal(extractConvexErrorMessage(sampleConvexWrappedError), 'Credenciales inválidas.');
+
   await runLiveReadOnlyChecks();
 }
 

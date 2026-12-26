@@ -399,15 +399,36 @@ export function extractConvexErrorMessage(error: unknown): string {
   if (!(error instanceof Error)) {
     return 'No se pudo completar la comunicación con el servidor.';
   }
+  const maybeData = (error as { data?: unknown }).data;
+  if (maybeData && typeof maybeData === 'object') {
+    const dataRecord = maybeData as Record<string, unknown>;
+    if (typeof dataRecord.message === 'string' && dataRecord.message.trim()) {
+      return dataRecord.message.trim();
+    }
+  } else if (typeof maybeData === 'string' && maybeData.trim()) {
+    return maybeData.trim();
+  }
+
   const msg = error.message || '';
   if (msg.includes('Failed to fetch') || msg.includes('NetworkError')) {
     return 'No hay conexión con https://famous-emu-297.convex.cloud. Verifica tu red e intenta de nuevo.';
   }
   const cleaned = msg
     .replace(/^\[CONVEX[^\]]*\]\s*/i, '')
-    .replace(/^Uncaught Error:\s*/i, '')
+    .replace(/^Uncaught (?:ConvexError|Error):\s*/i, '')
     .replace(/\s+at\s+.+$/s, '')
     .trim();
+
+  if (cleaned.startsWith('{') && cleaned.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+      if (typeof parsed.message === 'string' && parsed.message.trim()) {
+        return parsed.message.trim();
+      }
+    } catch {
+      // Si no es JSON válido, devolver el texto limpio.
+    }
+  }
   return cleaned || 'Error del servidor Convex.';
 }
 

@@ -104,6 +104,7 @@ export default defineSchema({
     subtitle: v.optional(v.string()),
     summary: v.optional(v.string()),
     author: v.optional(v.string()),
+    authorImageUrl: v.optional(v.string()),
     topic: v.optional(v.string()),
     documentCode: v.optional(v.string()),
     // Metadatos editoriales explícitos para filtros y ficha (Fase 3)
@@ -216,6 +217,8 @@ export default defineSchema({
     // Imagen opcional autorizada con atribución obligatoria (Fase 4)
     imageUrl: v.optional(v.string()),
     imageStorageId: v.optional(v.id("_storage")),
+    thumbnailUrl: v.optional(v.string()),
+    thumbnailStorageId: v.optional(v.id("_storage")),
     imageAlt: v.optional(v.string()),
     imageCredit: v.optional(v.string()),
     publishedDate: v.string(),
@@ -258,6 +261,8 @@ export default defineSchema({
     displayName: v.string(),
     imageStorageId: v.optional(v.id("_storage")),
     imageUrl: v.optional(v.string()),
+    thumbnailStorageId: v.optional(v.id("_storage")),
+    thumbnailUrl: v.optional(v.string()),
     imageAlt: v.optional(v.string()),
     imageCredit: v.optional(v.string()),
     mimeType: v.optional(v.string()),

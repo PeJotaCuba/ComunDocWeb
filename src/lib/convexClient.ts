@@ -175,6 +175,7 @@ export interface ComunDocBackendClient {
     operationGrant: string;
     mimeType: string;
     sizeBytes?: number;
+    variant?: 'portrait' | 'thumbnail';
   }): Promise<string>;
   upsertAuthorPortrait(
     args: UpsertAuthorPortraitArgs & { operationGrant: string }
@@ -455,6 +456,7 @@ const generateAuthorPortraitUploadUrlRef = makeFunctionReference<
     operationGrant: string;
     mimeType: string;
     sizeBytes?: number;
+    variant?: 'portrait' | 'thumbnail';
   },
   string | { uploadUrl: string }
 >('adminCatalog:generateAuthorPortraitUploadUrl');
@@ -926,6 +928,7 @@ export function createConvexComunDocClient(
         operationGrant: string;
         mimeType: string;
         sizeBytes?: number;
+        variant?: 'portrait' | 'thumbnail';
       } = {
         sessionToken: args.sessionToken,
         operationGrant: args.operationGrant,
@@ -933,6 +936,9 @@ export function createConvexComunDocClient(
       };
       if (typeof args.sizeBytes === 'number' && Number.isFinite(args.sizeBytes)) {
         mutationArgs.sizeBytes = args.sizeBytes;
+      }
+      if (args.variant === 'portrait' || args.variant === 'thumbnail') {
+        mutationArgs.variant = args.variant;
       }
       const result = await client.mutation(
         generateAuthorPortraitUploadUrlRef,

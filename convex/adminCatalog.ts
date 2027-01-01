@@ -19,13 +19,13 @@ import {
 import {
   AUTHOR_SPEAKER_IDS,
   CANONICAL_AUTHOR_SPEAKERS,
-  isValidHttpsUrl,
+  isSafePublicHttpsImageUrl,
   isValidSha256Hex,
   MAX_SECTIONS_PER_VERSION,
   mergeUniqueIds,
+  resolveCanonicalSpeakerId,
   sanitizeTags,
-  validateAuthorPortraitUploadMetadata,
-  validateImageUploadMetadata,
+  validateImageVariantUploadMetadata,
   validateNewsImageAuthorization,
   validateSectionSize,
   validateUploadMetadata,
@@ -219,6 +219,7 @@ export const importDocumentWithSections = mutation({
     subtitle: v.optional(v.string()),
     summary: v.optional(v.string()),
     author: v.optional(v.string()),
+    authorImageUrl: v.optional(v.string()),
     topic: v.optional(v.string()),
     documentCode: v.optional(v.string()),
     documentType: v.optional(v.string()),
@@ -261,6 +262,7 @@ export const importDocumentWithSections = mutation({
       throw new ConvexError({ code: "INVALID_INPUT", message: "El título es obligatorio." });
     }
     assertSafeOptionalUrl(args.sourceUrl);
+    assertSafeOptionalHttpsUrl(args.authorImageUrl);
 
     if (args.sections.length === 0) {
       throw new ConvexError({
@@ -398,6 +400,7 @@ export const importDocumentWithSections = mutation({
         subtitle: args.subtitle?.trim() || existingDoc.subtitle,
         summary: args.summary?.trim() || existingDoc.summary,
         author: args.author?.trim() || existingDoc.author,
+        authorImageUrl: args.authorImageUrl?.trim() || existingDoc.authorImageUrl,
         topic: args.topic?.trim() || existingDoc.topic,
         documentType: args.documentType?.trim() || existingDoc.documentType,
         congressOrPlenum: args.congressOrPlenum?.trim() || existingDoc.congressOrPlenum,
@@ -438,6 +441,7 @@ export const importDocumentWithSections = mutation({
       subtitle: args.subtitle?.trim() || undefined,
       summary: args.summary?.trim() || undefined,
       author: args.author?.trim() || undefined,
+      authorImageUrl: args.authorImageUrl?.trim() || undefined,
       topic: args.topic?.trim() || undefined,
       documentCode: args.documentCode?.trim() || undefined,
       documentType: args.documentType?.trim() || undefined,
@@ -553,6 +557,7 @@ export const createDocument = mutation({
     subtitle: v.optional(v.string()),
     summary: v.optional(v.string()),
     author: v.optional(v.string()),
+    authorImageUrl: v.optional(v.string()),
     topic: v.optional(v.string()),
     documentCode: v.optional(v.string()),
     documentType: v.optional(v.string()),
@@ -583,6 +588,7 @@ export const createDocument = mutation({
       throw new ConvexError({ code: "INVALID_INPUT", message: "El título es obligatorio." });
     }
     assertSafeOptionalUrl(args.sourceUrl);
+    assertSafeOptionalHttpsUrl(args.authorImageUrl);
 
     const now = Date.now();
     const versionLabel = args.initialVersionLabel?.trim() || "1.0";
@@ -592,6 +598,7 @@ export const createDocument = mutation({
       subtitle: args.subtitle?.trim() || undefined,
       summary: args.summary?.trim() || undefined,
       author: args.author?.trim() || undefined,
+      authorImageUrl: args.authorImageUrl?.trim() || undefined,
       topic: args.topic?.trim() || undefined,
       documentCode: args.documentCode?.trim() || undefined,
       documentType: args.documentType?.trim() || undefined,
@@ -645,6 +652,7 @@ export const updateDocument = mutation({
     subtitle: v.optional(v.string()),
     summary: v.optional(v.string()),
     author: v.optional(v.string()),
+    authorImageUrl: v.optional(v.string()),
     topic: v.optional(v.string()),
     documentCode: v.optional(v.string()),
     documentType: v.optional(v.string()),
@@ -678,6 +686,7 @@ export const updateDocument = mutation({
       throw new ConvexError({ code: "INVALID_INPUT", message: "El título es obligatorio." });
     }
     assertSafeOptionalUrl(args.sourceUrl);
+    assertSafeOptionalHttpsUrl(args.authorImageUrl);
 
     const now = Date.now();
     await ctx.db.patch(args.documentId, {
@@ -686,6 +695,10 @@ export const updateDocument = mutation({
       subtitle: args.subtitle?.trim() || undefined,
       summary: args.summary?.trim() || undefined,
       author: args.author?.trim() || undefined,
+      authorImageUrl:
+        args.authorImageUrl !== undefined
+          ? args.authorImageUrl.trim() || undefined
+          : existing.authorImageUrl,
       topic: args.topic?.trim() || undefined,
       documentCode: args.documentCode?.trim() || undefined,
       documentType: args.documentType?.trim() || undefined,
@@ -1050,6 +1063,7 @@ export const generateNewsImageUploadUrl = mutation({
     operationGrant: v.optional(v.string()),
     mimeType: v.string(),
     sizeBytes: v.optional(v.number()),
+    variant: v.optional(v.union(v.literal("original"), v.literal("thumbnail"))),
   },
   handler: async (ctx, args) => {
     await requirePrivilegedMutation(ctx, {
@@ -1058,7 +1072,8 @@ export const generateNewsImageUploadUrl = mutation({
       operation: "adminCatalog:generateNewsImageUploadUrl",
       args,
     });
-    const check = validateImageUploadMetadata(args.mimeType, args.sizeBytes);
+    const variant = args.variant === "thumbnail" ? "thumbnail" : "news";
+    const check = validateImageVariantUploadMetadata(args.mimeType, args.sizeBytes, variant);
     if (!check.ok) {
       throw new ConvexError({ code: check.code, message: check.message });
     }
@@ -1087,10 +1102,16 @@ export const listNews = query({
         const resolvedImageUrl = item.imageStorageId
           ? ((await ctx.storage.getUrl(item.imageStorageId)) ?? item.imageUrl)
           : item.imageUrl;
+        const resolvedThumbnailUrl = resolvedImageUrl
+          ? item.thumbnailStorageId
+            ? ((await ctx.storage.getUrl(item.thumbnailStorageId)) ?? item.thumbnailUrl)
+            : item.thumbnailUrl
+          : undefined;
         const relatedIds = mergeUniqueIds(item.relatedDocumentId, item.relatedDocumentIds);
         return {
           ...item,
           imageUrl: resolvedImageUrl,
+          thumbnailUrl: resolvedThumbnailUrl,
           relatedDocumentIds: relatedIds,
         };
       }),
@@ -1113,6 +1134,8 @@ export const createNews = mutation({
     relatedDocumentIds: v.optional(v.array(v.id("documents"))),
     imageUrl: v.optional(v.string()),
     imageStorageId: v.optional(v.id("_storage")),
+    thumbnailUrl: v.optional(v.string()),
+    thumbnailStorageId: v.optional(v.id("_storage")),
     imageAlt: v.optional(v.string()),
     imageCredit: v.optional(v.string()),
     publishedDate: v.string(),
@@ -1134,6 +1157,31 @@ export const createNews = mutation({
     }
     assertSafeOptionalUrl(args.sourceUrl);
     assertSafeOptionalHttpsUrl(args.imageUrl);
+    assertSafeOptionalHttpsUrl(args.thumbnailUrl);
+
+    const systemApi = (ctx.db as unknown as {
+      system?: { get: (id: unknown) => Promise<{ contentType?: string; size?: number } | null> };
+    }).system;
+    if (args.imageStorageId && systemApi) {
+      const meta = await systemApi.get(args.imageStorageId);
+      if (meta) {
+        const check = validateImageVariantUploadMetadata(meta.contentType ?? "", meta.size, "news");
+        if (!check.ok) {
+          await ctx.storage.delete(args.imageStorageId);
+          throw new ConvexError({ code: check.code, message: check.message });
+        }
+      }
+    }
+    if (args.thumbnailStorageId && systemApi) {
+      const meta = await systemApi.get(args.thumbnailStorageId);
+      if (meta) {
+        const check = validateImageVariantUploadMetadata(meta.contentType ?? "", meta.size, "thumbnail");
+        if (!check.ok) {
+          await ctx.storage.delete(args.thumbnailStorageId);
+          throw new ConvexError({ code: check.code, message: check.message });
+        }
+      }
+    }
 
     const hasImage = Boolean(args.imageStorageId || args.imageUrl?.trim());
     const authCheck = validateNewsImageAuthorization(hasImage, args.imageCredit);
@@ -1165,6 +1213,8 @@ export const createNews = mutation({
       relatedDocumentIds: mergedRelated.length > 0 ? mergedRelated : undefined,
       imageUrl: args.imageUrl?.trim() || undefined,
       imageStorageId: args.imageStorageId,
+      thumbnailUrl: hasImage ? args.thumbnailUrl?.trim() || undefined : undefined,
+      thumbnailStorageId: hasImage ? args.thumbnailStorageId : undefined,
       imageAlt: hasImage ? args.imageAlt?.trim() || undefined : undefined,
       imageCredit: hasImage ? args.imageCredit?.trim() || undefined : undefined,
       publishedDate: args.publishedDate.trim() || new Date(now).toISOString().slice(0, 10),
@@ -1194,7 +1244,10 @@ export const updateNews = mutation({
     relatedDocumentIds: v.optional(v.array(v.id("documents"))),
     imageUrl: v.optional(v.string()),
     imageStorageId: v.optional(v.id("_storage")),
+    thumbnailUrl: v.optional(v.string()),
+    thumbnailStorageId: v.optional(v.id("_storage")),
     clearImage: v.optional(v.boolean()),
+    clearThumbnail: v.optional(v.boolean()),
     imageAlt: v.optional(v.string()),
     imageCredit: v.optional(v.string()),
     publishedDate: v.string(),
@@ -1214,10 +1267,48 @@ export const updateNews = mutation({
     }
     assertSafeOptionalUrl(args.sourceUrl);
     assertSafeOptionalHttpsUrl(args.imageUrl);
+    assertSafeOptionalHttpsUrl(args.thumbnailUrl);
+
+    const systemApi = (ctx.db as unknown as {
+      system?: { get: (id: unknown) => Promise<{ contentType?: string; size?: number } | null> };
+    }).system;
+    if (!args.clearImage && args.imageStorageId && systemApi) {
+      const meta = await systemApi.get(args.imageStorageId);
+      if (meta) {
+        const check = validateImageVariantUploadMetadata(meta.contentType ?? "", meta.size, "news");
+        if (!check.ok) {
+          await ctx.storage.delete(args.imageStorageId);
+          throw new ConvexError({ code: check.code, message: check.message });
+        }
+      }
+    }
+    if (!args.clearImage && !args.clearThumbnail && args.thumbnailStorageId && systemApi) {
+      const meta = await systemApi.get(args.thumbnailStorageId);
+      if (meta) {
+        const check = validateImageVariantUploadMetadata(meta.contentType ?? "", meta.size, "thumbnail");
+        if (!check.ok) {
+          await ctx.storage.delete(args.thumbnailStorageId);
+          throw new ConvexError({ code: check.code, message: check.message });
+        }
+      }
+    }
 
     const nextStorageId = args.clearImage ? undefined : (args.imageStorageId ?? existing.imageStorageId);
     const nextImageUrl = args.clearImage ? undefined : (args.imageUrl?.trim() || undefined);
     const hasImage = Boolean(nextStorageId || nextImageUrl);
+    const replacingOriginal = Boolean(
+      args.imageStorageId &&
+        existing.imageStorageId &&
+        args.imageStorageId !== existing.imageStorageId,
+    );
+    const clearThumb = Boolean(args.clearImage || args.clearThumbnail || !hasImage);
+    const nextThumbnailStorageId = clearThumb
+      ? undefined
+      : (args.thumbnailStorageId ?? (replacingOriginal ? undefined : existing.thumbnailStorageId));
+    const nextThumbnailUrl = clearThumb
+      ? undefined
+      : args.thumbnailUrl?.trim() ||
+        (args.thumbnailStorageId || replacingOriginal ? undefined : existing.thumbnailUrl);
     const authCheck = validateNewsImageAuthorization(hasImage, args.imageCredit);
     if (!authCheck.ok) {
       throw new ConvexError({ code: authCheck.code, message: authCheck.message });
@@ -1234,6 +1325,29 @@ export const updateNews = mutation({
       }
     }
 
+    if (
+      existing.imageStorageId &&
+      existing.imageStorageId !== nextStorageId &&
+      existing.imageStorageId !== nextThumbnailStorageId
+    ) {
+      try {
+        await ctx.storage.delete(existing.imageStorageId);
+      } catch {
+        // El blob anterior pudo haber sido eliminado previamente; continuar de forma segura
+      }
+    }
+    if (
+      existing.thumbnailStorageId &&
+      existing.thumbnailStorageId !== nextThumbnailStorageId &&
+      existing.thumbnailStorageId !== nextStorageId
+    ) {
+      try {
+        await ctx.storage.delete(existing.thumbnailStorageId);
+      } catch {
+        // El blob anterior pudo haber sido eliminado previamente; continuar de forma segura
+      }
+    }
+
     const now = Date.now();
     await ctx.db.patch(args.newsId, {
       title: args.title.trim(),
@@ -1247,6 +1361,8 @@ export const updateNews = mutation({
       relatedDocumentIds: mergedRelated.length > 0 ? mergedRelated : undefined,
       imageUrl: nextImageUrl,
       imageStorageId: nextStorageId,
+      thumbnailUrl: nextThumbnailUrl,
+      thumbnailStorageId: nextThumbnailStorageId,
       imageAlt: hasImage ? args.imageAlt?.trim() || undefined : undefined,
       imageCredit: hasImage ? args.imageCredit?.trim() || undefined : undefined,
       publishedDate: args.publishedDate.trim(),
@@ -1451,10 +1567,29 @@ export const listAuthorPortraits = query({
         const row = byId.get(speakerId);
         let resolvedUrl: string | undefined;
         if (row?.imageStorageId) {
-          resolvedUrl = (await ctx.storage.getUrl(row.imageStorageId)) ?? undefined;
+          const storageUrl = await ctx.storage.getUrl(row.imageStorageId);
+          if (storageUrl && isSafePublicHttpsImageUrl(storageUrl)) {
+            resolvedUrl = storageUrl;
+          }
         }
-        if (!resolvedUrl && row?.imageUrl && isValidHttpsUrl(row.imageUrl)) {
+        if (!resolvedUrl && row?.imageUrl && isSafePublicHttpsImageUrl(row.imageUrl)) {
           resolvedUrl = row.imageUrl.trim();
+        }
+        let resolvedThumbnailUrl: string | undefined;
+        if (resolvedUrl) {
+          if (row?.thumbnailStorageId) {
+            const thumbStorageUrl = await ctx.storage.getUrl(row.thumbnailStorageId);
+            if (thumbStorageUrl && isSafePublicHttpsImageUrl(thumbStorageUrl)) {
+              resolvedThumbnailUrl = thumbStorageUrl;
+            }
+          }
+          if (
+            !resolvedThumbnailUrl &&
+            row?.thumbnailUrl &&
+            isSafePublicHttpsImageUrl(row.thumbnailUrl)
+          ) {
+            resolvedThumbnailUrl = row.thumbnailUrl.trim();
+          }
         }
         return {
           speakerId,
@@ -1462,6 +1597,8 @@ export const listAuthorPortraits = query({
           hasPortrait: Boolean(resolvedUrl),
           imageStorageId: row?.imageStorageId ?? undefined,
           imageUrl: resolvedUrl,
+          thumbnailStorageId: resolvedUrl ? (row?.thumbnailStorageId ?? undefined) : undefined,
+          thumbnailUrl: resolvedThumbnailUrl,
           imageAlt: resolvedUrl ? row?.imageAlt : undefined,
           imageCredit: resolvedUrl ? row?.imageCredit : undefined,
           mimeType: row?.mimeType ?? undefined,
@@ -1480,6 +1617,7 @@ export const generateAuthorPortraitUploadUrl = mutation({
     operationGrant: v.optional(v.string()),
     mimeType: v.string(),
     sizeBytes: v.optional(v.number()),
+    variant: v.optional(v.union(v.literal("portrait"), v.literal("thumbnail"))),
   },
   handler: async (ctx, args) => {
     await requirePrivilegedMutation(ctx, {
@@ -1488,7 +1626,8 @@ export const generateAuthorPortraitUploadUrl = mutation({
       operation: "adminCatalog:generateAuthorPortraitUploadUrl",
       args,
     });
-    const check = validateAuthorPortraitUploadMetadata(args.mimeType, args.sizeBytes);
+    const variant = args.variant === "thumbnail" ? "thumbnail" : "portrait";
+    const check = validateImageVariantUploadMetadata(args.mimeType, args.sizeBytes, variant);
     if (!check.ok) {
       throw new ConvexError({ code: check.code, message: check.message });
     }
@@ -1504,6 +1643,10 @@ export const upsertAuthorPortrait = mutation({
     speakerId: authorSpeakerIdValidator,
     imageStorageId: v.optional(v.id("_storage")),
     imageUrl: v.optional(v.string()),
+    thumbnailStorageId: v.optional(v.id("_storage")),
+    thumbnailUrl: v.optional(v.string()),
+    clearPortrait: v.optional(v.boolean()),
+    clearThumbnail: v.optional(v.boolean()),
     imageAlt: v.optional(v.string()),
     imageCredit: v.optional(v.string()),
     mimeType: v.optional(v.string()),
@@ -1517,25 +1660,102 @@ export const upsertAuthorPortrait = mutation({
       args,
     });
 
-    assertSafeOptionalHttpsUrl(args.imageUrl);
-    if (args.mimeType) {
-      const check = validateAuthorPortraitUploadMetadata(args.mimeType, args.sizeBytes);
-      if (!check.ok) {
-        throw new ConvexError({ code: check.code, message: check.message });
-      }
-    } else if (args.sizeBytes !== undefined) {
-      const check = validateAuthorPortraitUploadMetadata("image/jpeg", args.sizeBytes);
-      if (!check.ok) {
-        throw new ConvexError({ code: check.code, message: check.message });
+    const cleanUrl = args.imageUrl?.trim() || undefined;
+    const cleanThumbUrl = args.thumbnailUrl?.trim() || undefined;
+    if (!args.clearPortrait && !args.imageStorageId && !cleanUrl) {
+      throw new ConvexError({
+        code: "INVALID_INPUT",
+        message: "Debes proporcionar una imagen en Storage, una URL HTTPS válida o activar clearPortrait.",
+      });
+    }
+    if (!args.clearPortrait && cleanUrl) {
+      assertSafeOptionalHttpsUrl(cleanUrl);
+    }
+    if (!args.clearPortrait && !args.clearThumbnail && cleanThumbUrl) {
+      assertSafeOptionalHttpsUrl(cleanThumbUrl);
+    }
+
+    if (!args.clearPortrait) {
+      if (args.mimeType) {
+        const check = validateImageVariantUploadMetadata(args.mimeType, args.sizeBytes, "portrait");
+        if (!check.ok) {
+          throw new ConvexError({ code: check.code, message: check.message });
+        }
+      } else if (args.sizeBytes !== undefined) {
+        const check = validateImageVariantUploadMetadata("image/jpeg", args.sizeBytes, "portrait");
+        if (!check.ok) {
+          throw new ConvexError({ code: check.code, message: check.message });
+        }
       }
     }
 
-    const cleanUrl = args.imageUrl?.trim() || undefined;
-    if (!args.imageStorageId && !cleanUrl) {
-      throw new ConvexError({
-        code: "INVALID_INPUT",
-        message: "Debes proporcionar una imagen en Storage o una URL HTTPS válida.",
-      });
+    // Preferir Storage sobre URL externa; si se activa clearPortrait se retira original y miniatura
+    const nextStorageId = args.clearPortrait ? undefined : args.imageStorageId;
+    const nextImageUrl = args.clearPortrait
+      ? undefined
+      : nextStorageId
+        ? undefined
+        : cleanUrl;
+    const nextThumbnailStorageId =
+      args.clearPortrait || args.clearThumbnail ? undefined : args.thumbnailStorageId;
+    const nextThumbnailUrl =
+      args.clearPortrait || args.clearThumbnail
+        ? undefined
+        : nextThumbnailStorageId
+          ? undefined
+          : cleanThumbUrl;
+
+    const systemApi = (ctx.db as unknown as {
+      system?: { get: (id: unknown) => Promise<{ contentType?: string; size?: number } | null> };
+    }).system;
+    if (nextStorageId) {
+      if (systemApi) {
+        const meta = await systemApi.get(nextStorageId);
+        if (meta) {
+          const check = validateImageVariantUploadMetadata(
+            meta.contentType ?? "",
+            meta.size,
+            "portrait",
+          );
+          if (!check.ok) {
+            await ctx.storage.delete(nextStorageId);
+            throw new ConvexError({ code: check.code, message: check.message });
+          }
+        }
+      }
+      const resolvedStorageUrl = await ctx.storage.getUrl(nextStorageId);
+      if (!resolvedStorageUrl || !isSafePublicHttpsImageUrl(resolvedStorageUrl)) {
+        await ctx.storage.delete(nextStorageId);
+        throw new ConvexError({
+          code: "INVALID_STORAGE_IMAGE",
+          message: "No se pudo verificar una URL HTTPS válida para el retrato cargado en Storage.",
+        });
+      }
+    }
+
+    if (nextThumbnailStorageId) {
+      if (systemApi) {
+        const meta = await systemApi.get(nextThumbnailStorageId);
+        if (meta) {
+          const check = validateImageVariantUploadMetadata(
+            meta.contentType ?? "",
+            meta.size,
+            "thumbnail",
+          );
+          if (!check.ok) {
+            await ctx.storage.delete(nextThumbnailStorageId);
+            throw new ConvexError({ code: check.code, message: check.message });
+          }
+        }
+      }
+      const resolvedThumbUrl = await ctx.storage.getUrl(nextThumbnailStorageId);
+      if (!resolvedThumbUrl || !isSafePublicHttpsImageUrl(resolvedThumbUrl)) {
+        await ctx.storage.delete(nextThumbnailStorageId);
+        throw new ConvexError({
+          code: "INVALID_STORAGE_THUMBNAIL",
+          message: "No se pudo verificar una URL HTTPS válida para la miniatura cargada en Storage.",
+        });
+      }
     }
 
     const now = Date.now();
@@ -1545,57 +1765,94 @@ export const upsertAuthorPortrait = mutation({
       .withIndex("by_speaker_id", (q) => q.eq("speakerId", args.speakerId))
       .unique();
 
-    // Preferir Storage sobre URL externa; limpiar el blob previo si fue reemplazado o retirado
-    const nextStorageId = args.imageStorageId;
-    const nextImageUrl = nextStorageId ? undefined : cleanUrl;
-
-    if (existing?.imageStorageId && existing.imageStorageId !== nextStorageId) {
+    if (
+      existing?.imageStorageId &&
+      existing.imageStorageId !== nextStorageId &&
+      existing.imageStorageId !== nextThumbnailStorageId
+    ) {
       try {
         await ctx.storage.delete(existing.imageStorageId);
       } catch {
         // El blob anterior pudo haber sido eliminado previamente; continuar de forma segura
       }
     }
+    if (
+      existing?.thumbnailStorageId &&
+      existing.thumbnailStorageId !== nextThumbnailStorageId &&
+      existing.thumbnailStorageId !== nextStorageId
+    ) {
+      try {
+        await ctx.storage.delete(existing.thumbnailStorageId);
+      } catch {
+        // El blob anterior pudo haber sido eliminado previamente; continuar de forma segura
+      }
+    }
 
+    const hasPortrait = Boolean(nextStorageId || nextImageUrl);
+    const nextAlt = hasPortrait
+      ? args.imageAlt?.trim() || `Retrato oficial de ${displayName}`
+      : undefined;
+    const nextCredit = hasPortrait ? args.imageCredit?.trim() || undefined : undefined;
+
+    let id;
+    let nextRevision: number;
     if (existing) {
-      const nextRevision = existing.revision + 1;
+      nextRevision = existing.revision + 1;
       await ctx.db.patch(existing._id, {
         displayName,
         imageStorageId: nextStorageId,
         imageUrl: nextImageUrl,
-        imageAlt: args.imageAlt?.trim() || `Retrato oficial de ${displayName}`,
-        imageCredit: args.imageCredit?.trim() || undefined,
-        mimeType: args.mimeType?.trim().toLowerCase() || undefined,
-        sizeBytes: args.sizeBytes,
+        thumbnailStorageId: nextThumbnailStorageId,
+        thumbnailUrl: nextThumbnailUrl,
+        imageAlt: nextAlt,
+        imageCredit: nextCredit,
+        mimeType: hasPortrait ? args.mimeType?.trim().toLowerCase() || undefined : undefined,
+        sizeBytes: hasPortrait ? args.sizeBytes : undefined,
         revision: nextRevision,
         updatedAt: now,
       });
-      return {
-        id: existing._id,
+      id = existing._id;
+    } else {
+      nextRevision = 1;
+      id = await ctx.db.insert("authorPortraits", {
         speakerId: args.speakerId,
-        revision: nextRevision,
+        displayName,
+        imageStorageId: nextStorageId,
+        imageUrl: nextImageUrl,
+        thumbnailStorageId: nextThumbnailStorageId,
+        thumbnailUrl: nextThumbnailUrl,
+        imageAlt: nextAlt,
+        imageCredit: nextCredit,
+        mimeType: hasPortrait ? args.mimeType?.trim().toLowerCase() || undefined : undefined,
+        sizeBytes: hasPortrait ? args.sizeBytes : undefined,
+        revision: 1,
         updatedAt: now,
-      };
+      });
     }
 
-    const id = await ctx.db.insert("authorPortraits", {
-      speakerId: args.speakerId,
-      displayName,
-      imageStorageId: nextStorageId,
-      imageUrl: nextImageUrl,
-      imageAlt: args.imageAlt?.trim() || `Retrato oficial de ${displayName}`,
-      imageCredit: args.imageCredit?.trim() || undefined,
-      mimeType: args.mimeType?.trim().toLowerCase() || undefined,
-      sizeBytes: args.sizeBytes,
-      revision: 1,
-      updatedAt: now,
-    });
+    // Incrementar revision y updatedAt en los discursos de este orador para sincronización offline en Android
+    const speechDocs = await ctx.db
+      .query("documents")
+      .withIndex("by_category_status_order", (q) => q.eq("categorySlug", "discursos"))
+      .collect();
+
+    let affectedDocuments = 0;
+    for (const doc of speechDocs) {
+      if (resolveCanonicalSpeakerId(doc.author, doc.tags) === args.speakerId) {
+        await ctx.db.patch(doc._id, {
+          revision: doc.revision + 1,
+          updatedAt: now,
+        });
+        affectedDocuments += 1;
+      }
+    }
 
     return {
       id,
       speakerId: args.speakerId,
-      revision: 1,
+      revision: nextRevision,
       updatedAt: now,
+      affectedDocuments,
     };
   },
 });
@@ -1620,12 +1877,19 @@ export const removeAuthorPortrait = mutation({
       .unique();
 
     if (!existing) {
-      return { removed: true, speakerId: args.speakerId, revision: 0 };
+      return { removed: true, speakerId: args.speakerId, revision: 0, affectedDocuments: 0 };
     }
 
     if (existing.imageStorageId) {
       try {
         await ctx.storage.delete(existing.imageStorageId);
+      } catch {
+        // Ignorar si ya no existía en Storage
+      }
+    }
+    if (existing.thumbnailStorageId) {
+      try {
+        await ctx.storage.delete(existing.thumbnailStorageId);
       } catch {
         // Ignorar si ya no existía en Storage
       }
@@ -1636,6 +1900,8 @@ export const removeAuthorPortrait = mutation({
     await ctx.db.patch(existing._id, {
       imageStorageId: undefined,
       imageUrl: undefined,
+      thumbnailStorageId: undefined,
+      thumbnailUrl: undefined,
       imageAlt: undefined,
       imageCredit: undefined,
       mimeType: undefined,
@@ -1644,11 +1910,29 @@ export const removeAuthorPortrait = mutation({
       updatedAt: now,
     });
 
+    // Incrementar revision y updatedAt en los discursos de este orador para evitar resurrección en Android
+    const speechDocs = await ctx.db
+      .query("documents")
+      .withIndex("by_category_status_order", (q) => q.eq("categorySlug", "discursos"))
+      .collect();
+
+    let affectedDocuments = 0;
+    for (const doc of speechDocs) {
+      if (resolveCanonicalSpeakerId(doc.author, doc.tags) === args.speakerId) {
+        await ctx.db.patch(doc._id, {
+          revision: doc.revision + 1,
+          updatedAt: now,
+        });
+        affectedDocuments += 1;
+      }
+    }
+
     return {
       removed: true,
       speakerId: args.speakerId,
       revision: nextRevision,
       updatedAt: now,
+      affectedDocuments,
     };
   },
 });

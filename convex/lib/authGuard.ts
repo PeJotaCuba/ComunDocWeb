@@ -4,6 +4,7 @@ import type { Doc } from "../_generated/dataModel";
 import {
   computeOperationArgsHashWeb,
   DEVICE_ENFORCEMENT_ENV_NAME,
+  isSafePublicHttpsImageUrl,
   isSessionActive,
   isStrictDeviceEnforcementEnabled,
 } from "./securityRules";
@@ -214,19 +215,14 @@ export function assertSafeOptionalUrl(url: string | undefined): void {
 }
 
 /**
- * Exige que una URL opcional de imagen autorizada utilice estrictamente https://.
+ * Exige que una URL opcional de imagen autorizada utilice estrictamente https:// público y seguro.
  */
 export function assertSafeOptionalHttpsUrl(url: string | undefined): void {
   if (!url || url.trim().length === 0) return;
-  try {
-    const parsed = new URL(url.trim());
-    if (parsed.protocol !== "https:") {
-      throw new Error("Protocolo no permitido");
-    }
-  } catch {
+  if (!isSafePublicHttpsImageUrl(url)) {
     throw new ConvexError({
       code: "INVALID_IMAGE_URL",
-      message: "La URL de imagen autorizada debe utilizar https://.",
+      message: "La URL de imagen autorizada debe utilizar https:// sobre un dominio público válido.",
     });
   }
 }

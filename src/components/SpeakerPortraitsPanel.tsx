@@ -12,7 +12,7 @@ const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/png',
   'image/webp',
 ]);
-const MAX_PORTRAIT_BYTES = 5 * 1024 * 1024;
+const MAX_PORTRAIT_BYTES = 1 * 1024 * 1024;
 
 interface SpeakerPortraitsPanelProps {
   portraits: AuthorPortraitSummary[];
@@ -62,7 +62,7 @@ export function SpeakerPortraitsPanel({
     }
     if (file.size > MAX_PORTRAIT_BYTES) {
       setLocalError(
-        `La imagen pesa ${formatBytes(file.size)} y supera el máximo permitido de 5 MB.`
+        `La imagen pesa ${formatBytes(file.size)} y supera el máximo permitido de 1 MB para retratos.`
       );
       return;
     }
@@ -121,7 +121,7 @@ export function SpeakerPortraitsPanel({
           </h2>
           <p className="mt-0.5 text-xs text-[#4C586A]">
             Sincronizados con la sección Discursos en ComunDoc Android mediante{' '}
-            <span className="font-mono">authorPortraits</span> · JPEG, PNG o WebP hasta 5 MB.
+            <span className="font-mono">authorPortraits</span> · Original 1:1 (JPEG, PNG o WebP ≤ 1 MB) + miniatura WebP automática (256 px).
           </p>
         </div>
 
@@ -170,7 +170,7 @@ export function SpeakerPortraitsPanel({
                 <div className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden border border-[#E2DDD2] bg-[#FAF8F4]">
                   {hasPortrait ? (
                     <img
-                      src={summary!.imageUrl}
+                      src={summary!.thumbnailUrl || summary!.imageUrl}
                       alt={
                         summary?.imageAlt ||
                         `Retrato de ${speaker.displayName}`

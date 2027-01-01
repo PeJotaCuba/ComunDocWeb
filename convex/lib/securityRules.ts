@@ -568,7 +568,11 @@ export function encodeOffsetCursor(offset: number): string {
 // ---------------------------------------------------------------------------
 
 export const MAX_NEWS_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
+export const MAX_AUTHOR_PORTRAIT_ORIGINAL_BYTES = 1 * 1024 * 1024; // 1 MB
+export const MAX_IMAGE_THUMBNAIL_BYTES = 256 * 1024; // 256 KB
 export const MAX_RELATED_DOCUMENTS = 12;
+
+export type ImageUploadVariant = "news" | "portrait" | "thumbnail";
 
 export const ALLOWED_IMAGE_MIME_TYPES = new Set([
   "image/jpeg",
@@ -586,9 +590,43 @@ export function isValidHttpsUrl(rawUrl: string | undefined): boolean {
   }
 }
 
+/**
+ * Valida que una URL de imagen externa sea estrictamente HTTPS sobre un dominio público
+ * (rechaza http, credenciales embebidas, localhost, loopback, link-local y rangos privados).
+ */
+export function isSafePublicHttpsImageUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl || rawUrl.trim().length === 0) return true;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "[::1]" ||
+      host === "0.0.0.0" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal") ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function validateImageUploadMetadata(
   mimeType: string,
   sizeBytes?: number,
+  maxBytes: number = MAX_NEWS_IMAGE_BYTES,
 ): { ok: true; normalizedMime: string } | { ok: false; code: string; message: string } {
   const normalizedMime = mimeType.trim().toLowerCase();
   if (!ALLOWED_IMAGE_MIME_TYPES.has(normalizedMime)) {
@@ -606,15 +644,33 @@ export function validateImageUploadMetadata(
         message: "La imagen está vacía o su tamaño no es válido.",
       };
     }
-    if (sizeBytes > MAX_NEWS_IMAGE_BYTES) {
+    if (sizeBytes > maxBytes) {
+      const limitLabel =
+        maxBytes >= 1024 * 1024
+          ? `${Math.round(maxBytes / (1024 * 1024))} MB`
+          : `${Math.round(maxBytes / 1024)} KB`;
       return {
         ok: false,
         code: "IMAGE_TOO_LARGE",
-        message: "La imagen supera el límite seguro de 5 MB.",
+        message: `La imagen supera el límite seguro de ${limitLabel}.`,
       };
     }
   }
   return { ok: true, normalizedMime };
+}
+
+export function validateImageVariantUploadMetadata(
+  mimeType: string,
+  sizeBytes: number | undefined,
+  variant: ImageUploadVariant,
+): { ok: true; normalizedMime: string } | { ok: false; code: string; message: string } {
+  const maxBytes =
+    variant === "thumbnail"
+      ? MAX_IMAGE_THUMBNAIL_BYTES
+      : variant === "portrait"
+        ? MAX_AUTHOR_PORTRAIT_ORIGINAL_BYTES
+        : MAX_NEWS_IMAGE_BYTES;
+  return validateImageUploadMetadata(mimeType, sizeBytes, maxBytes);
 }
 
 export function validateNewsImageAuthorization(
@@ -1219,39 +1275,101 @@ export const CANONICAL_AUTHOR_SPEAKERS: Record<AuthorSpeakerId, CanonicalSpeaker
   },
 };
 
-export const MAX_AUTHOR_PORTRAIT_BYTES = MAX_NEWS_IMAGE_BYTES; // 5 MB
+export const MAX_AUTHOR_PORTRAIT_BYTES = MAX_AUTHOR_PORTRAIT_ORIGINAL_BYTES; // 1 MB
 
 export function validateAuthorPortraitUploadMetadata(
   mimeType: string,
   sizeBytes?: number,
+  variant: "portrait" | "thumbnail" = "portrait",
 ) {
-  return validateImageUploadMetadata(mimeType, sizeBytes);
+  return validateImageVariantUploadMetadata(mimeType, sizeBytes, variant);
 }
 
 /**
- * Resuelve el identificador canónico de orador a partir de `author` o de su ID.
+ * Resuelve el identificador canónico de orador a partir de `author` (o su ID)
+ * y opcionalmente de etiquetas `orador:`/`autor:`/`speaker:`.
  * Acepta variaciones de tildes, cargos previos o guiones sin interferir con otros autores.
  */
-export function resolveCanonicalSpeakerId(author?: string | null): AuthorSpeakerId | null {
-  if (!author || !author.trim()) return null;
-  const trimmed = author.trim().toLowerCase();
-  if (
-    trimmed === "fidel-castro-ruz" ||
-    trimmed === "raul-castro-ruz" ||
-    trimmed === "miguel-diaz-canel-bermudez"
-  ) {
-    return trimmed;
+export function resolveCanonicalSpeakerId(
+  author?: string | null,
+  tags?: string[] | null,
+): AuthorSpeakerId | null {
+  const matchFromString = (raw: string): AuthorSpeakerId | null => {
+    const trimmed = raw.trim().toLowerCase();
+    if (
+      trimmed === "fidel-castro-ruz" ||
+      trimmed === "raul-castro-ruz" ||
+      trimmed === "miguel-diaz-canel-bermudez"
+    ) {
+      return trimmed;
+    }
+
+    const normalized = normalizeForSearch(raw)
+      .replace(/[-.,;:/]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (normalized.includes("fidel castro")) {
+      return "fidel-castro-ruz";
+    }
+    if (normalized.includes("raul castro")) {
+      return "raul-castro-ruz";
+    }
+    if (normalized.includes("miguel diaz canel") || normalized.includes("diaz canel")) {
+      return "miguel-diaz-canel-bermudez";
+    }
+    return null;
+  };
+
+  if (author && author.trim()) {
+    const fromAuthor = matchFromString(author);
+    if (fromAuthor) return fromAuthor;
   }
 
-  const normalized = normalizeForSearch(author).replace(/[-.,;:/]+/g, " ").replace(/\s+/g, " ").trim();
-  if (normalized.includes("fidel castro")) {
-    return "fidel-castro-ruz";
+  if (tags && tags.length > 0) {
+    for (const rawTag of tags) {
+      const cleaned = rawTag
+        .trim()
+        .toLowerCase()
+        .replace(/^(?:orador|autor|speaker):/, "")
+        .trim();
+      if (!cleaned) continue;
+      const fromTag = matchFromString(cleaned);
+      if (fromTag) return fromTag;
+    }
   }
-  if (normalized.includes("raul castro")) {
-    return "raul-castro-ruz";
-  }
-  if (normalized.includes("miguel diaz canel")) {
-    return "miguel-diaz-canel-bermudez";
-  }
+
   return null;
+}
+
+/**
+ * Resuelve la URL HTTPS segura efectiva del retrato de autor para un documento público.
+ * Prioriza el retrato canónico de `authorPortraits` para `discursos`, evita resucitar
+ * URLs legadas cuando el administrador retiró explícitamente el retrato (`null`/`undefined`
+ * en el mapa canónico) y descarta URLs no HTTPS o privadas/locales.
+ */
+export function resolveEffectiveAuthorImageUrl(
+  doc: {
+    categorySlug: string;
+    author?: string;
+    authorImageUrl?: string;
+    tags?: string[];
+  },
+  portraitMap?: ReadonlyMap<AuthorSpeakerId, string | null | undefined>,
+): string | undefined {
+  if (doc.categorySlug === "discursos" && portraitMap && portraitMap.size > 0) {
+    const speakerId = resolveCanonicalSpeakerId(doc.author, doc.tags);
+    if (speakerId && portraitMap.has(speakerId)) {
+      const canonicalPortrait = portraitMap.get(speakerId)?.trim();
+      if (canonicalPortrait && isSafePublicHttpsImageUrl(canonicalPortrait)) {
+        return canonicalPortrait;
+      }
+      // Si existe entrada canónica explícitamente vacía (retirada), NO caer al legado.
+      return undefined;
+    }
+  }
+  const fallback = doc.authorImageUrl?.trim();
+  if (fallback && isSafePublicHttpsImageUrl(fallback)) {
+    return fallback;
+  }
+  return undefined;
 }

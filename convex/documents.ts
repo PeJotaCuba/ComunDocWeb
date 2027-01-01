@@ -3,13 +3,15 @@ import type { QueryCtx } from "./_generated/server";
 import { query } from "./_generated/server";
 import { categorySlugValidator, legislationStatusValidator } from "./schema";
 import {
+  AUTHOR_SPEAKER_IDS,
+  CANONICAL_AUTHOR_SPEAKERS,
   MAX_SYNC_BATCH_IDS,
   buildSyncManifestEntry,
   canPublicAccessSourceFile,
   computeCategoryFacets,
   decodeOffsetCursor,
   encodeOffsetCursor,
-  isValidHttpsUrl,
+  isSafePublicHttpsImageUrl,
   matchesDocumentFilters,
   resolveCanonicalSpeakerId,
   sanitizeSyncBatchIds,
@@ -17,15 +19,27 @@ import {
   type LegislationStatus,
 } from "./lib/securityRules";
 
+function resolveSafeAuthorImageUrl(rawUrl: string | undefined): string | undefined {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) return undefined;
+  return isSafePublicHttpsImageUrl(trimmed) ? trimmed : undefined;
+}
+
 export interface ResolvedCanonicalPortrait {
   speakerId: AuthorSpeakerId;
   imageUrl?: string;
+  thumbnailUrl?: string;
   revision: number;
   updatedAt: number;
 }
 
 export type CanonicalPortraitMap = Map<AuthorSpeakerId, ResolvedCanonicalPortrait>;
 
+/**
+ * Carga el mapa de retratos canónicos autorizados para los tres oradores de Discursos.
+ * Incluye entradas retiradas (`imageUrl: undefined`) para impedir que un documento legado
+ * resucite un retrato que el administrador ya eliminó.
+ */
 export async function loadCanonicalPortraitMap(
   ctx: QueryCtx,
 ): Promise<CanonicalPortraitMap> {
@@ -35,14 +49,28 @@ export async function loadCanonicalPortraitMap(
   for (const row of rows) {
     let resolvedUrl: string | undefined;
     if (row.imageStorageId) {
-      resolvedUrl = (await ctx.storage.getUrl(row.imageStorageId)) ?? undefined;
+      const storageUrl = await ctx.storage.getUrl(row.imageStorageId);
+      resolvedUrl = resolveSafeAuthorImageUrl(storageUrl ?? undefined);
     }
-    if (!resolvedUrl && row.imageUrl && isValidHttpsUrl(row.imageUrl)) {
-      resolvedUrl = row.imageUrl.trim();
+    if (!resolvedUrl) {
+      resolvedUrl = resolveSafeAuthorImageUrl(row.imageUrl);
     }
+
+    let resolvedThumbnailUrl: string | undefined;
+    if (resolvedUrl) {
+      if (row.thumbnailStorageId) {
+        const thumbStorageUrl = await ctx.storage.getUrl(row.thumbnailStorageId);
+        resolvedThumbnailUrl = resolveSafeAuthorImageUrl(thumbStorageUrl ?? undefined);
+      }
+      if (!resolvedThumbnailUrl) {
+        resolvedThumbnailUrl = resolveSafeAuthorImageUrl(row.thumbnailUrl);
+      }
+    }
+
     map.set(row.speakerId, {
       speakerId: row.speakerId,
       imageUrl: resolvedUrl,
+      thumbnailUrl: resolvedThumbnailUrl,
       revision: row.revision,
       updatedAt: row.updatedAt,
     });
@@ -54,21 +82,42 @@ export async function loadCanonicalPortraitMap(
 export function resolveDocumentPortraitProjection(
   author: string | undefined,
   portraitMap?: CanonicalPortraitMap,
+  options?: {
+    categorySlug?: string;
+    tags?: string[];
+    legacyAuthorImageUrl?: string;
+  },
 ) {
-  const speakerId = resolveCanonicalSpeakerId(author);
+  const speakerId = resolveCanonicalSpeakerId(author, options?.tags);
+  const legacySafeUrl = resolveSafeAuthorImageUrl(options?.legacyAuthorImageUrl);
+
   if (!speakerId) {
     return {
       authorSpeakerId: undefined,
-      authorImageUrl: undefined,
+      authorImageUrl: legacySafeUrl,
+      authorThumbnailUrl: undefined,
+      authorImageRevision: undefined,
       authorPortraitRevision: undefined,
       authorPortraitUpdatedAt: undefined,
     };
   }
+
+  const hasAuthoritativeEntry = Boolean(portraitMap && portraitMap.has(speakerId));
   const entry = portraitMap?.get(speakerId);
+  const effectiveImageUrl = hasAuthoritativeEntry
+    ? entry?.imageUrl
+    : legacySafeUrl;
+  const effectiveThumbnailUrl = effectiveImageUrl
+    ? entry?.thumbnailUrl
+    : undefined;
+  const effectiveRevision = entry?.revision ?? 0;
+
   return {
     authorSpeakerId: speakerId,
-    authorImageUrl: entry?.imageUrl,
-    authorPortraitRevision: entry?.revision ?? 0,
+    authorImageUrl: effectiveImageUrl,
+    authorThumbnailUrl: effectiveThumbnailUrl,
+    authorImageRevision: entry ? entry.revision : undefined,
+    authorPortraitRevision: effectiveRevision,
     authorPortraitUpdatedAt: entry?.updatedAt ?? null,
   };
 }
@@ -81,6 +130,7 @@ export function toPublicDocumentSummary(
     subtitle?: string;
     summary?: string;
     author?: string;
+    authorImageUrl?: string;
     topic?: string;
     documentCode?: string;
     documentType?: string;
@@ -100,7 +150,11 @@ export function toPublicDocumentSummary(
   },
   portraitMap?: CanonicalPortraitMap,
 ) {
-  const portrait = resolveDocumentPortraitProjection(doc.author, portraitMap);
+  const portrait = resolveDocumentPortraitProjection(doc.author, portraitMap, {
+    categorySlug: doc.categorySlug,
+    tags: doc.tags,
+    legacyAuthorImageUrl: doc.authorImageUrl,
+  });
   return {
     _id: doc._id,
     categorySlug: doc.categorySlug,
@@ -110,6 +164,8 @@ export function toPublicDocumentSummary(
     author: doc.author,
     authorSpeakerId: portrait.authorSpeakerId,
     authorImageUrl: portrait.authorImageUrl,
+    authorThumbnailUrl: portrait.authorThumbnailUrl,
+    authorImageRevision: portrait.authorImageRevision,
     authorPortraitRevision: portrait.authorPortraitRevision,
     authorPortraitUpdatedAt: portrait.authorPortraitUpdatedAt,
     topic: doc.topic,
@@ -133,20 +189,75 @@ export function toPublicDocumentSummary(
 }
 
 /**
+ * Listado público de retratos editoriales canónicos de los tres oradores de Discursos.
+ * Expone únicamente URLs HTTPS públicas seguras (Storage o enlace HTTPS autorizado).
+ * Si un retrato fue eliminado (`imageUrl === null`), también anula `thumbnailUrl`,
+ * `imageAlt` e `imageCredit` para evitar resurrecciones en clientes offline.
+ */
+export const listAuthorPortraits = query({
+  args: {},
+  handler: async (ctx) => {
+    const rows = await ctx.db.query("authorPortraits").collect();
+    const byId = new Map(rows.map((row) => [row.speakerId, row] as const));
+
+    return Promise.all(
+      AUTHOR_SPEAKER_IDS.map(async (speakerId) => {
+        const meta = CANONICAL_AUTHOR_SPEAKERS[speakerId];
+        const record = byId.get(speakerId);
+
+        let imageUrl: string | undefined;
+        if (record?.imageStorageId) {
+          const storageUrl = await ctx.storage.getUrl(record.imageStorageId);
+          imageUrl = resolveSafeAuthorImageUrl(storageUrl ?? undefined);
+        }
+        if (!imageUrl) {
+          imageUrl = resolveSafeAuthorImageUrl(record?.imageUrl);
+        }
+
+        let thumbnailUrl: string | undefined;
+        if (imageUrl) {
+          if (record?.thumbnailStorageId) {
+            const thumbStorageUrl = await ctx.storage.getUrl(record.thumbnailStorageId);
+            thumbnailUrl = resolveSafeAuthorImageUrl(thumbStorageUrl ?? undefined);
+          }
+          if (!thumbnailUrl) {
+            thumbnailUrl = resolveSafeAuthorImageUrl(record?.thumbnailUrl);
+          }
+        }
+
+        const displayName = record?.displayName ?? meta.displayName;
+        return {
+          speakerId,
+          speakerKey: speakerId,
+          displayName,
+          canonicalName: displayName,
+          imageUrl: imageUrl ?? null,
+          thumbnailUrl: thumbnailUrl ?? null,
+          imageAlt: imageUrl ? (record?.imageAlt ?? null) : null,
+          imageCredit: imageUrl ? (record?.imageCredit ?? null) : null,
+          revision: record?.revision ?? 0,
+          updatedAt: record?.updatedAt ?? null,
+        };
+      }),
+    );
+  },
+});
+
+/**
  * Listado público de documentos publicados por categoría.
  */
 export const listByCategory = query({
   args: { categorySlug: categorySlugValidator },
   handler: async (ctx, args) => {
-    const [docs, portraitMap] = await Promise.all([
-      ctx.db
-        .query("documents")
-        .withIndex("by_category_status_order", (q) =>
-          q.eq("categorySlug", args.categorySlug).eq("status", "publicado"),
-        )
-        .collect(),
-      loadCanonicalPortraitMap(ctx),
-    ]);
+    const docs = await ctx.db
+      .query("documents")
+      .withIndex("by_category_status_order", (q) =>
+        q.eq("categorySlug", args.categorySlug).eq("status", "publicado"),
+      )
+      .collect();
+
+    const portraitMap =
+      args.categorySlug === "discursos" ? await loadCanonicalPortraitMap(ctx) : undefined;
 
     return docs.map((doc) => toPublicDocumentSummary(doc, portraitMap));
   },
@@ -173,15 +284,15 @@ export const listByCategoryPaged = query({
     const boundedLimit = Math.min(Math.max(args.limit ?? 20, 1), 50);
     const offset = decodeOffsetCursor(args.cursor);
 
-    const [docs, portraitMap] = await Promise.all([
-      ctx.db
-        .query("documents")
-        .withIndex("by_category_status_order", (q) =>
-          q.eq("categorySlug", args.categorySlug).eq("status", "publicado"),
-        )
-        .collect(),
-      loadCanonicalPortraitMap(ctx),
-    ]);
+    const docs = await ctx.db
+      .query("documents")
+      .withIndex("by_category_status_order", (q) =>
+        q.eq("categorySlug", args.categorySlug).eq("status", "publicado"),
+      )
+      .collect();
+
+    const portraitMap =
+      args.categorySlug === "discursos" ? await loadCanonicalPortraitMap(ctx) : undefined;
 
     const filtered = docs
       .filter((doc) =>
@@ -234,14 +345,14 @@ export const listRecent = query({
   args: { limit: v.optional(v.number()) },
   handler: async (ctx, args) => {
     const boundedLimit = Math.min(Math.max(args.limit ?? 6, 1), 30);
-    const [docs, portraitMap] = await Promise.all([
-      ctx.db
-        .query("documents")
-        .withIndex("by_status_updated", (q) => q.eq("status", "publicado"))
-        .order("desc")
-        .take(boundedLimit),
-      loadCanonicalPortraitMap(ctx),
-    ]);
+    const docs = await ctx.db
+      .query("documents")
+      .withIndex("by_status_updated", (q) => q.eq("status", "publicado"))
+      .order("desc")
+      .take(boundedLimit);
+
+    const hasSpeechDoc = docs.some((doc) => doc.categorySlug === "discursos");
+    const portraitMap = hasSpeechDoc ? await loadCanonicalPortraitMap(ctx) : undefined;
 
     return docs.map((doc) => toPublicDocumentSummary(doc, portraitMap));
   },
@@ -262,15 +373,14 @@ export const getDetail = query({
       return null;
     }
 
-    const [publishedVersions, portraitMap] = await Promise.all([
-      ctx.db
-        .query("documentVersions")
-        .withIndex("by_document_status", (q) =>
-          q.eq("documentId", doc._id).eq("status", "publicado"),
-        )
-        .collect(),
-      loadCanonicalPortraitMap(ctx),
-    ]);
+    const publishedVersions = await ctx.db
+      .query("documentVersions")
+      .withIndex("by_document_status", (q) =>
+        q.eq("documentId", doc._id).eq("status", "publicado"),
+      )
+      .collect();
+    const portraitMap =
+      doc.categorySlug === "discursos" ? await loadCanonicalPortraitMap(ctx) : undefined;
 
     const orderedVersions = publishedVersions.sort((a, b) =>
       b.effectiveDate.localeCompare(a.effectiveDate),
@@ -378,6 +488,8 @@ export const getSyncManifestBatch = query({
         entries.push({
           ...buildSyncManifestEntry(rawId, null),
           authorImageUrl: null,
+          authorThumbnailUrl: null,
+          authorImageRevision: null,
           authorPortraitRevision: null,
         });
         continue;
@@ -387,11 +499,13 @@ export const getSyncManifestBatch = query({
         entries.push({
           ...buildSyncManifestEntry(rawId, null),
           authorImageUrl: null,
+          authorThumbnailUrl: null,
+          authorImageRevision: null,
           authorPortraitRevision: null,
         });
         continue;
       }
-      const speakerId = resolveCanonicalSpeakerId(doc.author);
+      const speakerId = resolveCanonicalSpeakerId(doc.author, doc.tags);
       const portrait = speakerId ? portraitMap.get(speakerId) : undefined;
       const effectiveRevision = (doc.revision ?? 1) + (portrait?.revision ?? 0);
       const effectiveUpdatedAt = Math.max(doc.updatedAt, portrait?.updatedAt ?? 0);
@@ -405,6 +519,8 @@ export const getSyncManifestBatch = query({
           currentVersionLabel: doc.currentVersionLabel,
         }),
         authorImageUrl: portrait?.imageUrl ?? null,
+        authorThumbnailUrl: portrait?.imageUrl ? (portrait.thumbnailUrl ?? null) : null,
+        authorImageRevision: portrait?.revision ?? null,
         authorPortraitRevision: portrait?.revision ?? null,
       });
     }
@@ -455,7 +571,7 @@ export const listPublishedUpdatesPaged = query({
 
     const projected = docs
       .map((doc) => {
-        const speakerId = resolveCanonicalSpeakerId(doc.author);
+        const speakerId = resolveCanonicalSpeakerId(doc.author, doc.tags);
         const portrait = speakerId ? portraitMap.get(speakerId) : undefined;
         const effectiveUpdatedAt = Math.max(doc.updatedAt, portrait?.updatedAt ?? 0);
         const effectiveRevision = (doc.revision ?? 1) + (portrait?.revision ?? 0);
@@ -467,6 +583,8 @@ export const listPublishedUpdatesPaged = query({
           currentVersionId: doc.currentVersionId ?? null,
           currentVersionLabel: doc.currentVersionLabel,
           authorImageUrl: portrait?.imageUrl ?? null,
+          authorThumbnailUrl: portrait?.imageUrl ? (portrait.thumbnailUrl ?? null) : null,
+          authorImageRevision: portrait?.revision ?? null,
           authorPortraitRevision: portrait?.revision ?? null,
         };
       })

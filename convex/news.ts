@@ -7,8 +7,8 @@ import {
   computeNewsFacets,
   decodeOffsetCursor,
   encodeOffsetCursor,
+  isSafePublicHttpsImageUrl,
   isValidHttpUrl,
-  isValidHttpsUrl,
   matchesNewsFilters,
   mergeUniqueIds,
 } from "./lib/securityRules";
@@ -38,10 +38,32 @@ async function resolvePublicRelatedDocuments(ctx: QueryCtx, item: Doc<"news">) {
 async function resolvePublicNewsImageUrl(ctx: QueryCtx, item: Doc<"news">): Promise<string | undefined> {
   if (item.imageStorageId) {
     const storageUrl = await ctx.storage.getUrl(item.imageStorageId);
-    if (storageUrl) return storageUrl;
+    if (storageUrl && isSafePublicHttpsImageUrl(storageUrl)) return storageUrl;
   }
-  if (item.imageUrl && item.imageUrl.trim().length > 0 && isValidHttpsUrl(item.imageUrl)) {
+  if (
+    item.imageUrl &&
+    item.imageUrl.trim().length > 0 &&
+    isSafePublicHttpsImageUrl(item.imageUrl)
+  ) {
     return item.imageUrl.trim();
+  }
+  return undefined;
+}
+
+async function resolvePublicNewsThumbnailUrl(
+  ctx: QueryCtx,
+  item: Doc<"news">,
+): Promise<string | undefined> {
+  if (item.thumbnailStorageId) {
+    const storageUrl = await ctx.storage.getUrl(item.thumbnailStorageId);
+    if (storageUrl && isSafePublicHttpsImageUrl(storageUrl)) return storageUrl;
+  }
+  if (
+    item.thumbnailUrl &&
+    item.thumbnailUrl.trim().length > 0 &&
+    isSafePublicHttpsImageUrl(item.thumbnailUrl)
+  ) {
+    return item.thumbnailUrl.trim();
   }
   return undefined;
 }
@@ -49,6 +71,9 @@ async function resolvePublicNewsImageUrl(ctx: QueryCtx, item: Doc<"news">): Prom
 async function toPublicNewsDto(ctx: QueryCtx, item: Doc<"news">) {
   const relatedDocuments = await resolvePublicRelatedDocuments(ctx, item);
   const resolvedImageUrl = await resolvePublicNewsImageUrl(ctx, item);
+  const resolvedThumbnailUrl = resolvedImageUrl
+    ? await resolvePublicNewsThumbnailUrl(ctx, item)
+    : undefined;
   const safeSourceUrl =
     item.sourceUrl && item.sourceUrl.trim().length > 0 && isValidHttpUrl(item.sourceUrl)
       ? item.sourceUrl.trim()
@@ -64,8 +89,10 @@ async function toPublicNewsDto(ctx: QueryCtx, item: Doc<"news">) {
     sourceUrl: safeSourceUrl,
     categorySlug: item.categorySlug,
     imageUrl: resolvedImageUrl,
+    thumbnailUrl: resolvedThumbnailUrl,
     imageAlt: resolvedImageUrl ? item.imageAlt : undefined,
     imageCredit: resolvedImageUrl ? item.imageCredit : undefined,
+    revision: item.revision,
     relatedDocumentId: relatedDocuments[0]?._id,
     relatedDocumentIds: relatedDocuments.map((d) => d._id),
     relatedDocuments,

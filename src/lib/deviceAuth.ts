@@ -143,6 +143,7 @@ export interface DeviceAuthService {
     sessionToken: string;
     mimeType: string;
     sizeBytes?: number;
+    variant?: 'portrait' | 'thumbnail';
   }): Promise<string>;
   authorizedUpsertAuthorPortrait(
     params: UpsertAuthorPortraitArgs
@@ -584,10 +585,14 @@ export function createDeviceAuthService(params: {
       sessionToken,
       mimeType,
       sizeBytes,
+      variant,
     }) {
       const args: Record<string, unknown> = { mimeType };
       if (typeof sizeBytes === 'number' && Number.isFinite(sizeBytes)) {
         args.sizeBytes = sizeBytes;
+      }
+      if (variant === 'portrait' || variant === 'thumbnail') {
+        args.variant = variant;
       }
       const operationGrant = await requestOperationGrant({
         sessionToken,
@@ -600,6 +605,9 @@ export function createDeviceAuthService(params: {
         mimeType,
         ...(typeof sizeBytes === 'number' && Number.isFinite(sizeBytes)
           ? { sizeBytes }
+          : {}),
+        ...(variant === 'portrait' || variant === 'thumbnail'
+          ? { variant }
           : {}),
       });
     },

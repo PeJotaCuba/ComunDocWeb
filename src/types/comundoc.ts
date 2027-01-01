@@ -250,6 +250,8 @@ export interface AuthorPortraitSummary {
   hasPortrait: boolean;
   imageStorageId?: string;
   imageUrl?: string;
+  thumbnailStorageId?: string;
+  thumbnailUrl?: string;
   imageAlt?: string;
   imageCredit?: string;
   mimeType?: string;
@@ -258,12 +260,18 @@ export interface AuthorPortraitSummary {
   updatedAt: number | null;
 }
 
+export type AuthorPortraitUploadVariant = 'portrait' | 'thumbnail';
+
 export interface UpsertAuthorPortraitArgs {
   sessionToken: string;
   operationGrant?: string;
   speakerId: AuthorSpeakerId;
   imageStorageId?: string;
   imageUrl?: string;
+  thumbnailStorageId?: string;
+  thumbnailUrl?: string;
+  clearPortrait?: boolean;
+  clearThumbnail?: boolean;
   imageAlt?: string;
   imageCredit?: string;
   mimeType?: string;

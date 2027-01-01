@@ -15,20 +15,30 @@ import {
   canonicalizeOperationArgs,
   computeOperationArgsHashWeb,
   hasDocumentVersionChanged,
+  isSafePublicHttpsImageUrl,
   isStrictDeviceEnforcementEnabled,
   isValidRecoveryKey,
+  MAX_AUTHOR_PORTRAIT_ORIGINAL_BYTES,
+  MAX_IMAGE_THUMBNAIL_BYTES,
+  MAX_NEWS_IMAGE_BYTES,
   MIN_ADMIN_ACTIVE_DEVICES,
   MAX_ADMIN_ACTIVE_DEVICES,
   DEFAULT_ADMIN_ACTIVE_DEVICES,
   normalizeAllowedAdminOrigin,
   resolveCanonicalSpeakerId,
+  resolveEffectiveAuthorImageUrl,
   resolveMaxActiveDevices,
   sanitizeDeviceLabel,
   validateAuthorPortraitUploadMetadata,
+  validateImageVariantUploadMetadata,
   validateMaxActiveDevices,
   validateNewPasswordPolicy,
   validatePinPolicy,
 } from '../convex/lib/securityRules.ts';
+import {
+  computeThumbnailDimensions,
+  validatePortraitAspectAndSize,
+} from '../src/lib/imageThumbnails.ts';
 import {
   resolveDocumentPortraitProjection,
   toPublicDocumentSummary,
@@ -216,23 +226,86 @@ function runAuthorPortraitsParityTests() {
     resolveCanonicalSpeakerId('miguel-diaz-canel-bermudez'),
     'miguel-diaz-canel-bermudez'
   );
+  assert.equal(
+    resolveCanonicalSpeakerId(undefined, ['orador:raul-castro-ruz']),
+    'raul-castro-ruz'
+  );
   assert.equal(resolveCanonicalSpeakerId('José Martí'), null);
+
+  // Validación estricta por variante (retrato 1 MB, miniatura 256 KB, noticia 5 MB)
+  assert.equal(MAX_AUTHOR_PORTRAIT_ORIGINAL_BYTES, 1 * 1024 * 1024);
+  assert.equal(MAX_IMAGE_THUMBNAIL_BYTES, 256 * 1024);
+  assert.equal(MAX_NEWS_IMAGE_BYTES, 5 * 1024 * 1024);
 
   assert.equal(validateAuthorPortraitUploadMetadata('image/jpeg', 1024).ok, true);
   assert.equal(validateAuthorPortraitUploadMetadata('image/png', 2048).ok, true);
   assert.equal(
-    validateAuthorPortraitUploadMetadata('image/webp', 5 * 1024 * 1024).ok,
+    validateAuthorPortraitUploadMetadata('image/webp', 1 * 1024 * 1024).ok,
     true
+  );
+  assert.equal(
+    validateAuthorPortraitUploadMetadata('image/webp', 1 * 1024 * 1024 + 1).ok,
+    false
   );
   assert.equal(
     validateAuthorPortraitUploadMetadata('image/svg+xml', 1024).ok,
     false
   );
+  assert.equal(validateAuthorPortraitUploadMetadata('image/png', 0).ok, false);
+
   assert.equal(
-    validateAuthorPortraitUploadMetadata('image/png', 5 * 1024 * 1024 + 1).ok,
+    validateImageVariantUploadMetadata('image/webp', 256 * 1024, 'thumbnail').ok,
+    true
+  );
+  assert.equal(
+    validateImageVariantUploadMetadata('image/webp', 256 * 1024 + 1, 'thumbnail').ok,
     false
   );
-  assert.equal(validateAuthorPortraitUploadMetadata('image/png', 0).ok, false);
+  assert.equal(
+    validateImageVariantUploadMetadata('image/jpeg', 5 * 1024 * 1024, 'news').ok,
+    true
+  );
+  assert.equal(
+    validateImageVariantUploadMetadata('image/jpeg', 5 * 1024 * 1024 + 1, 'news').ok,
+    false
+  );
+
+  // Validación de URLs HTTPS públicas seguras para imágenes
+  assert.equal(
+    isSafePublicHttpsImageUrl('https://famous-emu-297.convex.cloud/api/storage/abc'),
+    true
+  );
+  assert.equal(isSafePublicHttpsImageUrl('http://example.com/a.webp'), false);
+  assert.equal(isSafePublicHttpsImageUrl('https://user:pass@example.com/a.webp'), false);
+  assert.equal(isSafePublicHttpsImageUrl('https://localhost/a.webp'), false);
+  assert.equal(isSafePublicHttpsImageUrl('https://127.0.0.1/a.webp'), false);
+  assert.equal(isSafePublicHttpsImageUrl('https://192.168.1.5/a.webp'), false);
+  assert.equal(isSafePublicHttpsImageUrl('https://10.0.0.2/a.webp'), false);
+  assert.equal(isSafePublicHttpsImageUrl('https://172.16.0.9/a.webp'), false);
+  assert.equal(isSafePublicHttpsImageUrl('https://169.254.169.254/latest'), false);
+  assert.equal(isSafePublicHttpsImageUrl('https://intranet.local/img.png'), false);
+
+  // Helpers de miniatura y proporción 1:1 en cliente
+  assert.equal(
+    validatePortraitAspectAndSize(200_000, 'image/webp', { width: 1122, height: 1122 }).ok,
+    true
+  );
+  assert.equal(
+    validatePortraitAspectAndSize(200_000, 'image/webp', { width: 1200, height: 800 }).ok,
+    false
+  );
+  assert.equal(
+    validatePortraitAspectAndSize(1 * 1024 * 1024 + 1, 'image/webp', { width: 1000, height: 1000 }).ok,
+    false
+  );
+  assert.deepEqual(
+    computeThumbnailDimensions(1122, 1122, { maxDimension: 256, squareCrop: true }),
+    { sx: 0, sy: 0, sw: 1122, sh: 1122, dw: 256, dh: 256 }
+  );
+  assert.deepEqual(
+    computeThumbnailDimensions(1280, 720, { maxDimension: 640, squareCrop: false }),
+    { sx: 0, sy: 0, sw: 1280, sh: 720, dw: 640, dh: 360 }
+  );
 
   const portraitMap: CanonicalPortraitMap = new Map([
     [
@@ -240,8 +313,19 @@ function runAuthorPortraitsParityTests() {
       {
         speakerId: 'fidel-castro-ruz',
         imageUrl: 'https://famous-emu-297.convex.cloud/api/storage/fidel-img',
+        thumbnailUrl: 'https://famous-emu-297.convex.cloud/api/storage/fidel-thumb',
         revision: 3,
         updatedAt: 2000,
+      },
+    ],
+    [
+      'raul-castro-ruz',
+      {
+        speakerId: 'raul-castro-ruz',
+        imageUrl: undefined,
+        thumbnailUrl: undefined,
+        revision: 4,
+        updatedAt: 3000,
       },
     ],
   ]);
@@ -255,6 +339,11 @@ function runAuthorPortraitsParityTests() {
     projection.authorImageUrl,
     'https://famous-emu-297.convex.cloud/api/storage/fidel-img'
   );
+  assert.equal(
+    projection.authorThumbnailUrl,
+    'https://famous-emu-297.convex.cloud/api/storage/fidel-thumb'
+  );
+  assert.equal(projection.authorImageRevision, 3);
   assert.equal(projection.authorPortraitRevision, 3);
 
   const summary = toPublicDocumentSummary(
@@ -276,6 +365,42 @@ function runAuthorPortraitsParityTests() {
     summary.authorImageUrl,
     'https://famous-emu-297.convex.cloud/api/storage/fidel-img'
   );
+  assert.equal(
+    summary.authorThumbnailUrl,
+    'https://famous-emu-297.convex.cloud/api/storage/fidel-thumb'
+  );
+  assert.equal(summary.authorImageRevision, 3);
+
+  // Anti-resurrección: si el retrato canónico fue retirado, NO caer a doc.authorImageUrl legado
+  const clearedSummary = toPublicDocumentSummary(
+    {
+      _id: 'doc-2',
+      categorySlug: 'discursos',
+      title: 'Discurso con retrato retirado',
+      author: 'Raúl Castro Ruz',
+      authorImageUrl: 'https://cdn.example.org/legacy-raul.webp',
+      updatedAt: 1000,
+      revision: 2,
+      currentVersionId: 'ver-1',
+      currentVersionLabel: 'v1.0',
+      versionCount: 1,
+      tags: ['orador:raul-castro-ruz'],
+    },
+    portraitMap
+  );
+  assert.equal(clearedSummary.authorImageUrl, undefined);
+  assert.equal(clearedSummary.authorThumbnailUrl, undefined);
+  assert.equal(clearedSummary.authorImageRevision, 4);
+
+  const effectiveCleared = resolveEffectiveAuthorImageUrl(
+    {
+      categorySlug: 'discursos',
+      author: 'Raúl Castro Ruz',
+      authorImageUrl: 'https://cdn.example.org/legacy-raul.webp',
+    },
+    new Map([['raul-castro-ruz', null]])
+  );
+  assert.equal(effectiveCleared, undefined);
 
   // Detección incremental de cambio cuando cambia el retrato
   const syncBefore = buildSyncManifestEntry('doc-1', {
@@ -387,6 +512,21 @@ function runPrivilegedMutationsAuditTests() {
 
   const catalogSrc = fs.readFileSync(path.resolve('convex/adminCatalog.ts'), 'utf8');
   assert.ok(catalogSrc.includes('export const listAuthorPortraits = query('));
+  assert.ok(catalogSrc.includes('clearPortrait: v.optional(v.boolean())'));
+  assert.ok(catalogSrc.includes('clearThumbnail: v.optional(v.boolean())'));
+  assert.ok(catalogSrc.includes('thumbnailStorageId: v.optional(v.id("_storage"))'));
+  assert.ok(catalogSrc.includes('variant: v.optional(v.union(v.literal("portrait"), v.literal("thumbnail")))'));
+  assert.ok(catalogSrc.includes('variant: v.optional(v.union(v.literal("original"), v.literal("thumbnail")))'));
+  assert.ok(catalogSrc.includes('affectedDocuments'));
+
+  const documentsSrc = fs.readFileSync(path.resolve('convex/documents.ts'), 'utf8');
+  assert.ok(documentsSrc.includes('export const listAuthorPortraits = query('));
+  assert.ok(documentsSrc.includes('authorThumbnailUrl'));
+  assert.ok(documentsSrc.includes('authorImageRevision'));
+
+  const newsSrc = fs.readFileSync(path.resolve('convex/news.ts'), 'utf8');
+  assert.ok(newsSrc.includes('thumbnailUrl: resolvedThumbnailUrl'));
+  assert.ok(newsSrc.includes('revision: item.revision'));
 
   // Auditoría multi-dispositivo (sin límite artificial de .first() sobre adminDevices)
   const authGuardSrc = fs.readFileSync(path.resolve('convex/lib/authGuard.ts'), 'utf8');

@@ -58,6 +58,7 @@ import {
   processPublishForItem,
   processSaveDraftForItem,
 } from './lib/publishWorkflow.ts';
+import { preparePortraitUploadAssets } from './lib/imageThumbnails.ts';
 import {
   AdminShell,
   type AppSection,
@@ -1576,31 +1577,45 @@ export default function App() {
     const token = sessionRef.current?.sessionToken;
     if (!token) return;
     try {
-      const uploadUrl =
+      const prepared = await preparePortraitUploadAssets(params.file);
+      const originalUploadUrl =
         await deviceAuth.authorizedGenerateAuthorPortraitUploadUrl({
           sessionToken: token,
-          mimeType: params.file.type,
-          sizeBytes: params.file.size,
+          mimeType: prepared.originalMimeType,
+          sizeBytes: prepared.originalBytes.byteLength,
+          variant: 'portrait',
         });
-      const bytes = new Uint8Array(await params.file.arrayBuffer());
-      const storageId = await client.uploadBinaryFile(
-        uploadUrl,
-        bytes,
-        params.file.type
+      const imageStorageId = await client.uploadBinaryFile(
+        originalUploadUrl,
+        prepared.originalBytes,
+        prepared.originalMimeType
+      );
+      const thumbnailUploadUrl =
+        await deviceAuth.authorizedGenerateAuthorPortraitUploadUrl({
+          sessionToken: token,
+          mimeType: prepared.thumbnail.mimeType,
+          sizeBytes: prepared.thumbnail.bytes.byteLength,
+          variant: 'thumbnail',
+        });
+      const thumbnailStorageId = await client.uploadBinaryFile(
+        thumbnailUploadUrl,
+        prepared.thumbnail.bytes,
+        prepared.thumbnail.mimeType
       );
       await deviceAuth.authorizedUpsertAuthorPortrait({
         sessionToken: token,
         speakerId: params.speakerId,
-        imageStorageId: storageId,
+        imageStorageId,
+        thumbnailStorageId,
         imageAlt: params.imageAlt?.trim() || undefined,
         imageCredit: params.imageCredit?.trim() || undefined,
-        mimeType: params.file.type,
-        sizeBytes: params.file.size,
+        mimeType: prepared.originalMimeType,
+        sizeBytes: prepared.originalBytes.byteLength,
       });
       await loadAuthorPortraits(token);
       setBannerMessage({
         tone: 'ok',
-        text: 'Retrato del orador actualizado correctamente.',
+        text: `Retrato y miniatura WebP (${prepared.thumbnail.width}×${prepared.thumbnail.height} px) actualizados correctamente.`,
       });
     } catch (err) {
       throw new Error(extractConvexErrorMessage(err));

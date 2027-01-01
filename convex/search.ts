@@ -28,8 +28,7 @@ export const global = query({
     }
 
     const scope = args.scope ?? "all";
-    const [portraitMap, documents, news] = await Promise.all([
-      loadCanonicalPortraitMap(ctx),
+    const [documents, news] = await Promise.all([
       scope === "all" || scope === "documents"
         ? ctx.db
             .query("documents")
@@ -53,6 +52,9 @@ export const global = query({
             .take(20)
         : Promise.resolve([]),
     ]);
+
+    const hasSpeechDoc = documents.some((doc) => doc.categorySlug === "discursos");
+    const portraitMap = hasSpeechDoc ? await loadCanonicalPortraitMap(ctx) : undefined;
 
     return {
       documents: documents.map((doc) => toPublicDocumentSummary(doc, portraitMap)),
@@ -102,7 +104,6 @@ export const globalPaged = query({
     const boundedLimit = Math.min(Math.max(args.limit ?? 15, 1), 30);
     const offset = decodeOffsetCursor(args.cursor);
     const normalizedQuery = normalizeForSearch(trimmed);
-    const portraitMap = await loadCanonicalPortraitMap(ctx);
 
     const matchedDocsMap = new Map<string, ReturnType<typeof toPublicDocumentSummary>>();
     const sectionHits: Array<{
@@ -117,6 +118,10 @@ export const globalPaged = query({
     }> = [];
 
     if (scope === "all" || scope === "documents") {
+      const portraitMap =
+        !args.categorySlug || args.categorySlug === "discursos"
+          ? await loadCanonicalPortraitMap(ctx)
+          : undefined;
       // 1. Búsqueda por índice en título y resumen (estrictamente publicados)
       const [byTitle, bySummary] = await Promise.all([
         ctx.db

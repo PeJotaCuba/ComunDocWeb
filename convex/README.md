@@ -12,10 +12,11 @@ Para la guía completa de variables, despliegue desde este repositorio web y flu
 - **Modo estricto escalonado (`COMUNDOC_ADMIN_DEVICE_ENFORCEMENT`):** Permite transición controlada hasta confirmar el primer enrolamiento del dominio definitivo en producción y pasa a `"strict"` para bloquear cualquier método heredado.
 - **Credenciales con `scrypt` + sal aleatoria:** Soporta contraseña fuerte (`>= 12` caracteres) y PIN independiente (`6–12` dígitos), cambio obligatorio inicial, bloqueo temporal tras 5 intentos fallidos y sesiones de 8 horas cuyo hash SHA-256 se guarda en Convex.
 
-## Retratos canónicos y sincronización incremental
+## Retratos canónicos, miniaturas y sincronización incremental
 
-- **`authorPortraits`:** Soporta los tres oradores canónicos (`fidel-castro-ruz`, `raul-castro-ruz`, `miguel-diaz-canel-bermudez`) con imágenes JPEG/PNG/WebP de hasta 5 MB, prioridad a Convex Storage y retiro seguro con limpieza de blob.
-- **`documents:getSyncManifestBatch` y `documents:listPublishedUpdatesPaged`:** Proyectan `authorSpeakerId`, `authorImageUrl`, `authorPortraitRevision` y `authorPortraitUpdatedAt` e incorporan la actualización del retrato dentro de `revision` y `updatedAt` para la app Android.
+- **`authorPortraits` y `news`:** Soportan los tres oradores canónicos (`fidel-castro-ruz`, `raul-castro-ruz`, `miguel-diaz-canel-bermudez`) y variantes de imagen en Convex Storage: retrato original (`JPEG`/`PNG`/`WebP` ≤ 1 MB, recomendado 1:1), noticia original (≤ 5 MB) y miniatura ligera WebP (`variant: "thumbnail"`, ≤ 256 KB; objetivo 8–25 KB a 192–256 px en retratos y proporcional en noticias). Al reemplazar o retirar imágenes se limpian los blobs previos no referenciados y se validan metadatos reales en `_storage`.
+- **Anti-resurrección de retratos:** `clearPortrait: true` en `upsertAuthorPortrait` y `removeAuthorPortrait` limpian original, miniatura y atribución, e incrementan `revision` y `updatedAt` en los documentos de `discursos` asociados para que Android muestre el monograma de inmediato sin resucitar URLs antiguas.
+- **Consultas públicas:** `documents:listAuthorPortraits`, `documents:list*`, `documents:getDetail`, `documents:getSyncManifestBatch` y `documents:listPublishedUpdatesPaged` exponen `authorImageUrl`, `authorThumbnailUrl` y `authorImageRevision` junto a los campos heredados (`authorSpeakerId`, `authorPortraitRevision`, `authorPortraitUpdatedAt`). `news:*` expone `thumbnailUrl` y `revision`.
 
 ## Validación y despliegue
 

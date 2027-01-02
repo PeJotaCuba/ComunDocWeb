@@ -120,7 +120,10 @@ export function AdminShell({
       case 'highlights':
         return { primary: 'Novedades', secondary: 'Inicio de ComunDoc Android' };
       case 'ephemerides':
-        return { primary: 'Efemérides', secondary: 'Carrusel diario · America/Havana' };
+        return {
+          primary: 'Efemérides y Conmemoraciones',
+          secondary: 'Carrusel diario · America/Havana',
+        };
       case 'security':
         return { primary: 'Seguridad', secondary: 'Acceso y dispositivos' };
     }
@@ -316,7 +319,7 @@ export function AdminShell({
           >
             <span className="flex min-w-0 items-center gap-2.5">
               <CalendarDays className="h-4 w-4 shrink-0" />
-              <span className="truncate">Efemérides</span>
+              <span className="truncate">Efemérides y Conmemoraciones</span>
             </span>
             {typeof ephemeridesCount === 'number' && (
               <span className="font-mono text-xs tabular-nums text-[#667080]">

@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import {
+  buildEphemerisStableKey,
   computeEphemerisContentHash,
   compareEphemerides,
+  deriveDeterministicEphemerisTitle,
   formatMonthDay,
   getHavanaCivilDate,
   isValidEphemerisDate,
@@ -9,8 +12,12 @@ import {
   MAX_EPHEMERIS_TEXT_LENGTH,
   MAX_EPHEMERIS_TITLE_LENGTH,
   parseEphemeridesTxt,
+  resolveEphemerisDateForYear,
   SAMPLE_EPHEMERIDES_BLOCKS_TXT,
+  SAMPLE_EPHEMERIDES_CALENDAR_ES_TXT,
   SAMPLE_EPHEMERIDES_PIPE_TXT,
+  serializeEphemerisContentCanonical,
+  shouldShowSeparateEphemerisTitle,
   validateEphemerisInput,
 } from '../convex/lib/ephemeridesRules';
 import { computeEphemerisImportPreview } from '../src/lib/ephemerides';
@@ -690,7 +697,286 @@ async function runEphemeridesRulesAndContractTests() {
     ['INVALID_DATE', 'INVALID_YEAR', 'INVALID_FORMAT']
   );
 
-  // Límite de lote
+  // Muestra calendario anual en español (incluye conmemoración fija y móvil)
+  assert.equal(MAX_EPHEMERIS_IMPORT_BATCH, 1500);
+  const sampleCalendar = parseEphemeridesTxt(SAMPLE_EPHEMERIDES_CALENDAR_ES_TXT);
+  assert.equal(sampleCalendar.detectedFormat, 'calendar_es');
+  assert.equal(sampleCalendar.errors.length, 0);
+  assert.equal(sampleCalendar.items.length, 6);
+  assert.equal(
+    sampleCalendar.items.filter((i) => i.kind === 'national_commemoration').length,
+    2
+  );
+  assert.equal(
+    sampleCalendar.items.filter((i) => i.recurrence !== undefined).length,
+    1
+  );
+  assert.ok(sampleCalendar.items.some((i) => i.month === 2 && i.day === 29 && i.year === undefined));
+  assert.ok(sampleCalendar.items.some((i) => i.month === 1 && i.day === 28 && i.year === 1853));
+  assert.ok(sampleCalendar.items.every((i) => !shouldShowSeparateEphemerisTitle(i.title, i.text)));
+
+  // Casos borde calendar_es: BOM + CRLF + sin tildes + mayúsculas + errores por línea
+  const calendarBomCrlf = `\uFEFFEFEMERIDES DE FEBRERO\r\n\r\nDIA 29 DE FEBRERO\r\n1980: Descripción válida en bisiesto.\r\nSin año histórico en bisiesto.\r\n1980: Descripción válida en bisiesto.\r\n`;
+  const parsedCalOk = parseEphemeridesTxt(calendarBomCrlf);
+  assert.equal(parsedCalOk.detectedFormat, 'calendar_es');
+  assert.equal(parsedCalOk.errors.length, 0);
+  assert.equal(parsedCalOk.skippedIdenticalInFile, 1);
+  assert.equal(parsedCalOk.items.length, 2);
+  assert.deepEqual(
+    parsedCalOk.items.map((i) => i.year ?? null),
+    [1980, null]
+  );
+
+  const calendarBad = [
+    'Entrada huérfana antes del día',
+    'Efemérides de Febrero',
+    'Día 15 de marzo:',
+    '1959: Bajo encabezado inconsistente',
+    'Día 30 de febrero:',
+    'Día 10 de febrero:',
+    '1959:   ',
+    'Efemérides de Trece',
+  ].join('\n');
+  const parsedCalBad = parseEphemeridesTxt(calendarBad, { format: 'calendar_es' });
+  assert.equal(parsedCalBad.items.length, 0);
+  assert.deepEqual(
+    parsedCalBad.errors.map((e) => [e.line, e.code]),
+    [
+      [1, 'MISSING_DATE'],
+      [3, 'HEADER_DATE_MISMATCH'],
+      [4, 'MISSING_DATE'],
+      [5, 'INVALID_DATE'],
+      [7, 'MISSING_TEXT'],
+      [8, 'INVALID_DATE'],
+    ]
+  );
+
+  // Derivación determinista de título (no corta en "No.", no inventa palabras, no duplica en UI)
+  const longWithNo =
+    'Antonio Guiteras impulsa el Decreto No. 172, que dispone la intervención provisional de la Compañía Cubana de Electricidad. En recuerdo de este hecho se celebra el Día del Trabajador Eléctrico.';
+  const derivedNo = deriveDeterministicEphemerisTitle(longWithNo);
+  assert.equal(
+    derivedNo,
+    'Antonio Guiteras impulsa el Decreto No. 172, que dispone la intervención provisional de la Compañía Cubana de Electricidad.'
+  );
+  assert.equal(shouldShowSeparateEphemerisTitle(derivedNo, longWithNo), false);
+  assert.equal(shouldShowSeparateEphemerisTitle('Natalicio de José Martí', 'Natalicio de José Martí en La Habana el 28 de enero de 1853.'), true);
+
+  // Verificación de solo lectura contra el TXT anual REAL adjunto (si está presente en el entorno)
+  const realTxtPath = path.resolve('public/assets/aistudio/Efem_rides_Cuba_-_corregido_ee4737d0.txt');
+  if (fs.existsSync(realTxtPath)) {
+    const rawReal = fs.readFileSync(realTxtPath, 'utf8');
+    const parsedReal = parseEphemeridesTxt(rawReal);
+    assert.equal(parsedReal.detectedFormat, 'calendar_es');
+    assert.equal(parsedReal.errors.length, 0, `Errores inesperados en TXT real: ${JSON.stringify(parsedReal.errors.slice(0, 5))}`);
+    assert.equal(parsedReal.warnings.length, 0, `Advertencias inesperadas en TXT real: ${JSON.stringify(parsedReal.warnings.slice(0, 5))}`);
+    assert.equal(parsedReal.skippedIdenticalInFile, 0);
+    assert.equal(parsedReal.items.length, 1098);
+
+    const withYear = parsedReal.items.filter((i) => i.year !== undefined);
+    const withoutYear = parsedReal.items.filter((i) => i.year === undefined);
+    const uniqueDays = new Set(parsedReal.items.map((i) => i.monthDay));
+    const uniqueKeys = new Set(parsedReal.items.map((i) => i.stableKey));
+    const over180 = parsedReal.items.filter((i) => i.text.length > MAX_EPHEMERIS_TITLE_LENGTH);
+
+    assert.equal(withYear.length, 1085);
+    assert.equal(withoutYear.length, 13);
+    assert.equal(uniqueDays.size, 366);
+    assert.ok(uniqueDays.has('02-29'));
+    assert.equal(uniqueKeys.size, 1098);
+    assert.equal(over180.length, 6);
+    assert.ok(parsedReal.items.every((i) => i.source === undefined));
+    assert.ok(parsedReal.items.every((i) => i.title.length <= MAX_EPHEMERIS_TITLE_LENGTH));
+    assert.ok(parsedReal.items.every((i) => i.text.length <= MAX_EPHEMERIS_TEXT_LENGTH));
+    assert.ok(parsedReal.items.every((i) => !shouldShowSeparateEphemerisTitle(i.title, i.text)));
+
+    // Verificar preservación literal de cada descripción respecto a la línea fuente exacta
+    const rawLines = rawReal.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n');
+    for (const item of parsedReal.items) {
+      const sourceLine = rawLines[item.lineNumber - 1]!.trim();
+      const expectedText = item.year !== undefined
+        ? sourceLine.replace(/^\d{1,4}\s*:\s*/, '').trim()
+        : sourceLine;
+      assert.equal(item.text, expectedText, `Texto alterado en línea ${item.lineNumber}`);
+    }
+    console.log(
+      `PASS real_annual_ephemerides_txt (total=${parsedReal.items.length}, withYear=${withYear.length}, withoutYear=${withoutYear.length}, uniqueDays=${uniqueDays.size}, over180=${over180.length}, errors=0)`
+    );
+  }
+
+  // Verificación de solo lectura contra el TXT fusionado REAL (Efemérides y Conmemoraciones Cuba)
+  const mergedTxtPath = path.resolve(
+    'public/assets/aistudio/Efem_rides_y_Conmemoraciones_Cuba_-_ComunDoc_4bffc516.txt'
+  );
+  if (fs.existsSync(mergedTxtPath)) {
+    const rawBytes = fs.readFileSync(mergedTxtPath);
+    const sha256 = crypto.createHash('sha256').update(rawBytes).digest('hex');
+    assert.equal(
+      sha256,
+      '4bffc516c6024a2cd111e5d6eb07417ec662f42adae7a58ba603c1351adf8962'
+    );
+    const rawMerged = rawBytes.toString('utf8');
+    const parsedMerged = parseEphemeridesTxt(rawMerged);
+    assert.equal(parsedMerged.detectedFormat, 'calendar_es');
+    assert.equal(
+      parsedMerged.errors.length,
+      0,
+      `Errores inesperados en TXT fusionado: ${JSON.stringify(parsedMerged.errors.slice(0, 5))}`
+    );
+    assert.equal(
+      parsedMerged.warnings.length,
+      0,
+      `Advertencias inesperadas en TXT fusionado: ${JSON.stringify(parsedMerged.warnings.slice(0, 5))}`
+    );
+    assert.equal(parsedMerged.skippedIdenticalInFile, 0);
+    assert.equal(parsedMerged.items.length, 1168);
+
+    const nationalItems = parsedMerged.items.filter(
+      (i) => i.kind === 'national_commemoration'
+    );
+    const historicalItems = parsedMerged.items.filter((i) => i.kind === 'ephemeris');
+    const historicalWithYear = historicalItems.filter((i) => i.year !== undefined);
+    const historicalNoYear = historicalItems.filter((i) => i.year === undefined);
+    const movableItems = nationalItems.filter((i) => i.recurrence !== undefined);
+    const uniqueDays = new Set(parsedMerged.items.map((i) => i.monthDay));
+    const uniqueKeys = new Set(parsedMerged.items.map((i) => i.stableKey));
+
+    assert.equal(nationalItems.length, 70);
+    assert.equal(historicalWithYear.length, 1085);
+    assert.equal(historicalNoYear.length, 13);
+    assert.equal(movableItems.length, 3);
+    assert.equal(uniqueDays.size, 366);
+    assert.ok(uniqueDays.has('02-29'));
+    assert.equal(uniqueKeys.size, 1168);
+    assert.ok(parsedMerged.items.every((i) => i.source === undefined));
+    assert.ok(parsedMerged.items.every((i) => i.title.length <= MAX_EPHEMERIS_TITLE_LENGTH));
+    assert.ok(parsedMerged.items.every((i) => i.text.length <= MAX_EPHEMERIS_TEXT_LENGTH));
+    assert.ok(
+      parsedMerged.items.every((i) => !shouldShowSeparateEphemerisTitle(i.title, i.text))
+    );
+
+    // Verificar preservación literal de cada línea (incluyendo la línea 285 de 183 caracteres)
+    const rawLines = rawMerged.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n');
+    for (const item of parsedMerged.items) {
+      const sourceLine = rawLines[item.lineNumber - 1]!.trim();
+      const expectedText =
+        item.kind === 'national_commemoration'
+          ? sourceLine.replace(/^Conmemoraciones\s+Nacionales\s*:\s*/i, '').trim()
+          : item.year !== undefined
+            ? sourceLine.replace(/^\d{1,4}\s*:\s*/, '').trim()
+            : sourceLine;
+      assert.equal(item.text, expectedText, `Texto alterado en línea ${item.lineNumber}`);
+    }
+    const line285 = parsedMerged.items.find((i) => i.lineNumber === 285);
+    assert.ok(line285);
+    assert.equal(line285.kind, 'national_commemoration');
+    assert.equal(line285.text.length, 183);
+
+    // Verificar resolución determinista de las 3 fechas móviles en 2027 y 2028
+    const dogDay = movableItems.find((i) => i.text.includes('Día del Perro'));
+    const mothersDay = movableItems.find((i) => i.text.includes('Día de las Madres'));
+    const fathersDay = movableItems.find((i) => i.text.includes('Día de los Padres'));
+    assert.ok(dogDay && mothersDay && fathersDay);
+
+    assert.equal(resolveEphemerisDateForYear(dogDay, 2027).monthDay, '04-11');
+    assert.equal(resolveEphemerisDateForYear(dogDay, 2028).monthDay, '04-09');
+    assert.equal(resolveEphemerisDateForYear(mothersDay, 2027).monthDay, '05-09');
+    assert.equal(resolveEphemerisDateForYear(mothersDay, 2028).monthDay, '05-14');
+    assert.equal(resolveEphemerisDateForYear(fathersDay, 2027).monthDay, '06-20');
+    assert.equal(resolveEphemerisDateForYear(fathersDay, 2028).monthDay, '06-18');
+
+    // Verificar invariante de orden: conmemoraciones nacionales SIEMPRE primero
+    for (const md of ['01-01', '01-28', '02-24', '04-11', '05-09', '06-20']) {
+      const dayItems = parsedMerged.items
+        .filter((i) => resolveEphemerisDateForYear(i, 2027).monthDay === md)
+        .sort(compareEphemerides);
+      assert.ok(dayItems.length >= 2, `Se esperaban >=2 registros en ${md}`);
+      assert.equal(
+        dayItems[0]!.kind,
+        'national_commemoration',
+        `La conmemoración nacional debe ir primero en ${md}`
+      );
+      const firstHistoricalIdx = dayItems.findIndex((i) => i.kind === 'ephemeris');
+      if (firstHistoricalIdx !== -1) {
+        assert.ok(
+          dayItems.slice(firstHistoricalIdx).every((i) => i.kind === 'ephemeris'),
+          `Ninguna conmemoración puede quedar tras una efeméride en ${md}`
+        );
+      }
+    }
+
+    console.log(
+      `PASS real_merged_ephemerides_and_commemorations_txt (total=${parsedMerged.items.length}, national=${nationalItems.length}, movable=${movableItems.length}, withYear=${historicalWithYear.length}, withoutYear=${historicalNoYear.length}, uniqueDays=${uniqueDays.size}, errors=0)`
+    );
+  }
+
+  // Errores específicos de conmemoraciones nacionales y fecha móvil
+  const badComm = [
+    'Efemérides de Abril',
+    'Día 12 de abril:',
+    'Conmemoraciones Nacionales: Día del Perro (segundo domingo de abril; fecha de 2027).',
+    'Conmemoraciones Nacionales:   ',
+  ].join('\n');
+  const parsedBadComm = parseEphemeridesTxt(badComm, { format: 'calendar_es' });
+  assert.equal(parsedBadComm.items.length, 0);
+  assert.deepEqual(
+    parsedBadComm.errors.map((e) => [e.line, e.code]),
+    [
+      [3, 'HEADER_DATE_MISMATCH'],
+      [4, 'MISSING_TEXT'],
+    ]
+  );
+
+  // Compatibilidad retroactiva de clave estable y hash canónico para efemérides históricas
+  const plainCanonical = serializeEphemerisContentCanonical({
+    month: 1,
+    day: 28,
+    year: 1853,
+    kind: 'ephemeris',
+    title: 'Natalicio de José Martí',
+    text: 'Nace José Martí en La Habana.',
+    source: undefined,
+    status: 'publicado',
+  });
+  assert.equal(
+    plainCanonical,
+    JSON.stringify([
+      '01-28',
+      1853,
+      'Natalicio de José Martí',
+      'Nace José Martí en La Habana.',
+      null,
+      'publicado',
+    ])
+  );
+  assert.equal(
+    buildEphemerisStableKey({
+      month: 1,
+      day: 28,
+      year: 1853,
+      kind: 'ephemeris',
+      title: 'Natalicio de José Martí',
+    }),
+    '01-28|1853|natalicio de jose marti'
+  );
+  assert.equal(
+    buildEphemerisStableKey({
+      month: 4,
+      day: 11,
+      kind: 'national_commemoration',
+      recurrence: {
+        type: 'nth_weekday',
+        month: 4,
+        ordinal: 2,
+        weekday: 'sunday',
+        referenceYear: 2027,
+      },
+      title: 'Día del Perro',
+    }),
+    'nat|nth:04:2:sunday|dia del perro'
+  );
+
+  // Límite de lote (> 1500 bloqueado)
   const hugeLines = Array.from(
     { length: MAX_EPHEMERIS_IMPORT_BATCH + 2 },
     (_, i) => `${(i % 28) + 1}/${(i % 12) + 1}|${1800 + (i % 200)}|Registro ${i}|Detalle de prueba ${i}.|`
@@ -731,15 +1017,27 @@ async function runEphemeridesRulesAndContractTests() {
   assert.equal(preview.toUpdate, 1);
   assert.equal(preview.toCreate, 1);
 
-  // Orden determinista explícito
+  // Orden determinista explícito (conmemoraciones nacionales siempre primero)
   const sortedYears = [
-    { month: 1, day: 1, title: 'Sin año', year: undefined },
-    { month: 1, day: 1, title: 'Año 1959', year: 1959 },
-    { month: 1, day: 1, title: 'Año 1853', year: 1853 },
+    { month: 1, day: 1, title: 'Sin año', year: undefined, kind: 'ephemeris' as const },
+    { month: 1, day: 1, title: 'Año 1959', year: 1959, kind: 'ephemeris' as const },
+    { month: 1, day: 1, title: 'Año 1853', year: 1853, kind: 'ephemeris' as const },
+    {
+      month: 1,
+      day: 1,
+      title: 'Conmemoración nacional',
+      year: undefined,
+      kind: 'national_commemoration' as const,
+    },
   ].sort(compareEphemerides);
   assert.deepEqual(
-    sortedYears.map((x) => x.year ?? null),
-    [1853, 1959, null]
+    sortedYears.map((x) => `${x.kind}:${x.year ?? 'null'}`),
+    [
+      'national_commemoration:null',
+      'ephemeris:1853',
+      'ephemeris:1959',
+      'ephemeris:null',
+    ]
   );
 
   // 7) Auditoría de seguridad en convex/adminEphemerides.ts y convex/ephemerides.ts
@@ -766,6 +1064,7 @@ async function runEphemeridesRulesAndContractTests() {
   }
   assert.ok(adminEphSrc.includes('SCOPE_COUNT_MISMATCH'));
   assert.ok(adminEphSrc.includes('SCOPE_ITEM_MISMATCH'));
+  assert.ok(adminEphSrc.includes('commemorationCount'));
 
   const publicEphSrc = fs.readFileSync(path.resolve('convex/ephemerides.ts'), 'utf8');
   assert.ok(publicEphSrc.includes('export const getMeta = query('));
@@ -774,6 +1073,11 @@ async function runEphemeridesRulesAndContractTests() {
   assert.ok(publicEphSrc.includes('export const listByMonth = query('));
   assert.ok(publicEphSrc.includes('export const listAllPublishedCompact = query('));
   assert.ok(publicEphSrc.includes('getHavanaCivilDate'));
+  assert.ok(publicEphSrc.includes('currentYearHavana'));
+  assert.ok(publicEphSrc.includes('resolvedYear'));
+  assert.ok(publicEphSrc.includes('readPublishedForDate'));
+  assert.ok(publicEphSrc.includes('kind'));
+  assert.ok(publicEphSrc.includes('recurrence'));
   assert.ok(!publicEphSrc.includes('adminUsers') && !publicEphSrc.includes('adminSessions'));
 
   console.log('PASS convex_ephemerides_rules_parser_and_security_tests');

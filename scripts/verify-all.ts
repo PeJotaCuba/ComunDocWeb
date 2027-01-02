@@ -2,6 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  buildEphemerisStableKey,
+  compareEphemerides,
+  serializeEphemerisContentCanonical,
+} from '../convex/lib/ephemeridesRules.ts';
+import {
   buildInitialMetadata,
   decodeUtf8Strict,
   parseDocumentText,
@@ -1580,12 +1585,17 @@ async function runFullDeviceAuthAndEditorialMockTests() {
         countsByMonth[r.month - 1] += 1;
         days.add(r.monthDay);
       }
+      const commemorationCount = all.filter(
+        (r) => r.kind === 'national_commemoration'
+      ).length;
       return {
         revision: ephemerisMetaRev,
         totalCount: all.length,
         publishedCount: all.filter((r) => r.status === 'publicado').length,
         draftCount: all.filter((r) => r.status === 'borrador').length,
         archivedCount: all.filter((r) => r.status === 'archivado').length,
+        commemorationCount,
+        historicalCount: all.length - commemorationCount,
         countsByMonth,
         daysCoveredCount: days.size,
         todayHavana: {
@@ -1623,17 +1633,39 @@ async function runFullDeviceAuthAndEditorialMockTests() {
       const id = `eph-${ephemeridesStore.size + 1}`;
       const monthDay = `${String(args.month).padStart(2, '0')}-${String(args.day).padStart(2, '0')}`;
       const status = args.status ?? 'publicado';
+      const kind = args.kind ?? 'ephemeris';
+      const stableKey = buildEphemerisStableKey({
+        month: args.month,
+        day: args.day,
+        year: args.year,
+        kind,
+        recurrence: args.recurrence,
+        title: args.title,
+      });
+      const contentHash = serializeEphemerisContentCanonical({
+        month: args.month,
+        day: args.day,
+        year: args.year,
+        kind,
+        recurrence: args.recurrence,
+        title: args.title,
+        text: args.text,
+        source: args.source,
+        status,
+      });
       ephemeridesStore.set(id, {
         _id: id,
         month: args.month,
         day: args.day,
         monthDay,
         ...(args.year !== undefined ? { year: args.year } : {}),
+        ...(kind !== 'ephemeris' ? { kind } : {}),
+        ...(args.recurrence ? { recurrence: args.recurrence } : {}),
         title: args.title,
         text: args.text,
         ...(args.source ? { source: args.source } : {}),
-        stableKey: `${monthDay}|${args.year ?? ''}|${args.title.toLowerCase()}`,
-        contentHash: `${monthDay}:${args.year ?? ''}:${args.title}:${args.text}`,
+        stableKey,
+        contentHash,
         sortKeyYear: args.year ?? 999999,
         status,
         revision: 1,
@@ -1700,8 +1732,27 @@ async function runFullDeviceAuthAndEditorialMockTests() {
       }
       for (const item of args.items) {
         const monthDay = `${String(item.month).padStart(2, '0')}-${String(item.day).padStart(2, '0')}`;
-        const stableKey = `${monthDay}|${item.year ?? ''}|${item.title.toLowerCase()}`;
-        const contentHash = `${monthDay}:${item.year ?? ''}:${item.title}:${item.text}`;
+        const status = item.status ?? 'publicado';
+        const kind = item.kind ?? 'ephemeris';
+        const stableKey = buildEphemerisStableKey({
+          month: item.month,
+          day: item.day,
+          year: item.year,
+          kind,
+          recurrence: item.recurrence,
+          title: item.title,
+        });
+        const contentHash = serializeEphemerisContentCanonical({
+          month: item.month,
+          day: item.day,
+          year: item.year,
+          kind,
+          recurrence: item.recurrence,
+          title: item.title,
+          text: item.text,
+          source: item.source,
+          status,
+        });
         const existing = Array.from(ephemeridesStore.values()).find(
           (r) => r.stableKey === stableKey
         );
@@ -1713,13 +1764,15 @@ async function runFullDeviceAuthAndEditorialMockTests() {
             day: item.day,
             monthDay,
             ...(item.year !== undefined ? { year: item.year } : {}),
+            ...(kind !== 'ephemeris' ? { kind } : {}),
+            ...(item.recurrence ? { recurrence: item.recurrence } : {}),
             title: item.title,
             text: item.text,
             ...(item.source ? { source: item.source } : {}),
             stableKey,
             contentHash,
             sortKeyYear: item.year ?? 999999,
-            status: item.status ?? 'publicado',
+            status,
             revision: 1,
             createdAt: Date.now(),
             updatedAt: Date.now(),
@@ -1730,6 +1783,8 @@ async function runFullDeviceAuthAndEditorialMockTests() {
         } else {
           ephemeridesStore.set(existing._id, {
             ...existing,
+            kind: kind !== 'ephemeris' ? kind : undefined,
+            recurrence: item.recurrence,
             text: item.text,
             contentHash,
             revision: existing.revision + 1,
@@ -2359,6 +2414,85 @@ async function runFullDeviceAuthAndEditorialMockTests() {
   });
   assert.equal(ephSummary.countsByMonth[1], 1);
   assert.equal(ephSummary.countsByMonth[4], 1);
+  // Verificar lote anual sintético de 1098 registros (>1000) en una sola operación firmada + idempotencia
+  const syntheticAnnualItems = Array.from({ length: 1098 }, (_, i) => {
+    const month = (i % 12) + 1;
+    const day = (i % 28) + 1;
+    return {
+      month,
+      day,
+      year: 1700 + Math.floor(i / 4),
+      title: `Registro sintético anual ${i + 1}`,
+      text: `Descripción sintética anual verificable número ${i + 1}.`,
+    };
+  });
+  const annualImport1 = await deviceAuth2.authorizedImportEphemeridesBatch({
+    sessionToken: sessPwd.sessionToken,
+    mode: 'upsert',
+    items: syntheticAnnualItems,
+  });
+  assert.equal(annualImport1.created, 1098);
+  assert.equal(annualImport1.updated, 0);
+  const annualImport2 = await deviceAuth2.authorizedImportEphemeridesBatch({
+    sessionToken: sessPwd.sessionToken,
+    mode: 'upsert',
+    items: syntheticAnnualItems,
+  });
+  assert.equal(annualImport2.created, 0);
+  assert.equal(annualImport2.updated, 0);
+  assert.equal(annualImport2.skipped, 1098);
+  // Registro previo de febrero 29 permanece intacto
+  const ephSummaryAfterAnnual = await mockBackend.getEphemeridesSummary({
+    sessionToken: sessPwd.sessionToken,
+  });
+  assert.equal(ephSummaryAfterAnnual.totalCount, 1100);
+
+  // Conmemoración nacional móvil firmada + idempotencia + prioridad de orden
+  const commBatchItems = [
+    {
+      month: 4,
+      day: 11,
+      kind: 'national_commemoration' as const,
+      recurrence: {
+        type: 'nth_weekday' as const,
+        month: 4,
+        ordinal: 2,
+        weekday: 'sunday' as const,
+        referenceYear: 2027,
+      },
+      title: 'Día del Perro (segundo domingo de abril; fecha de 2027).',
+      text: 'Día del Perro (segundo domingo de abril; fecha de 2027).',
+    },
+    {
+      month: 4,
+      day: 11,
+      year: 1958,
+      kind: 'ephemeris' as const,
+      title: 'Hecho histórico sintético de abril',
+      text: 'Hecho histórico sintético de abril.',
+    },
+  ];
+  const commImport1 = await deviceAuth2.authorizedImportEphemeridesBatch({
+    sessionToken: sessPwd.sessionToken,
+    mode: 'upsert',
+    items: commBatchItems,
+  });
+  assert.equal(commImport1.created, 2);
+  const commImport2 = await deviceAuth2.authorizedImportEphemeridesBatch({
+    sessionToken: sessPwd.sessionToken,
+    mode: 'upsert',
+    items: commBatchItems,
+  });
+  assert.equal(commImport2.skipped, 2);
+  const april11Sorted = Array.from(ephemeridesStore.values())
+    .filter((r) => r.month === 4 && r.day === 11 && r.title.includes('sintético de abril') || r.kind === 'national_commemoration')
+    .sort(compareEphemerides);
+  assert.equal(april11Sorted[0]?.kind, 'national_commemoration');
+  const ephSummaryWithComm = await mockBackend.getEphemeridesSummary({
+    sessionToken: sessPwd.sessionToken,
+  });
+  assert.equal(ephSummaryWithComm.commemorationCount, 1);
+
   await deviceAuth2.authorizedDeleteEphemeris({
     sessionToken: sessPwd.sessionToken,
     ephemerisId: ephCreated.id,

@@ -13,12 +13,30 @@ export const MAX_EPHEMERIS_TITLE_LENGTH = 180;
 export const MIN_EPHEMERIS_TEXT_LENGTH = 3;
 export const MAX_EPHEMERIS_TEXT_LENGTH = 2000;
 export const MAX_EPHEMERIS_SOURCE_LENGTH = 240;
-export const MAX_EPHEMERIS_IMPORT_BATCH = 1000;
+export const MAX_EPHEMERIS_IMPORT_BATCH = 1500;
 export const MAX_EPHEMERIS_IMPORT_BYTES = 1_500_000;
 
 export type EphemerisStatus = "borrador" | "publicado" | "archivado";
-export type EphemerisTxtFormat = "auto" | "blocks" | "pipe";
-export type DetectedEphemerisTxtFormat = "blocks" | "pipe" | "empty";
+export type EphemerisKind = "ephemeris" | "national_commemoration";
+export type EphemerisWeekday =
+  | "sunday"
+  | "monday"
+  | "tuesday"
+  | "wednesday"
+  | "thursday"
+  | "friday"
+  | "saturday";
+
+export interface EphemerisRecurrenceRule {
+  type: "nth_weekday";
+  month: number;
+  ordinal: number; // 1..5
+  weekday: EphemerisWeekday;
+  referenceYear?: number;
+}
+
+export type EphemerisTxtFormat = "auto" | "calendar_es" | "blocks" | "pipe";
+export type DetectedEphemerisTxtFormat = "calendar_es" | "blocks" | "pipe" | "empty";
 export type EphemerisImportMode = "upsert" | "replace_month" | "replace_year";
 
 export const SPANISH_MONTH_NAMES = [
@@ -93,6 +111,8 @@ export interface EphemerisNormalizedInput {
   month: number;
   day: number;
   year?: number;
+  kind?: EphemerisKind;
+  recurrence?: EphemerisRecurrenceRule;
   title: string;
   text: string;
   source?: string;
@@ -104,6 +124,7 @@ export interface EphemerisValidationResult {
   errors: string[];
   normalized?: EphemerisNormalizedInput & {
     monthDay: string;
+    kind: EphemerisKind;
     stableKey: string;
     sortKeyYear: number;
   };
@@ -113,6 +134,7 @@ export interface EphemerisSortable {
   month: number;
   day: number;
   year?: number;
+  kind?: EphemerisKind;
   sortKeyYear?: number;
   title: string;
   stableKey?: string;
@@ -126,6 +148,8 @@ export interface ParsedEphemerisEntry {
   day: number;
   monthDay: string;
   year?: number;
+  kind: EphemerisKind;
+  recurrence?: EphemerisRecurrenceRule;
   title: string;
   text: string;
   source?: string;
@@ -139,6 +163,7 @@ export interface EphemerisParseIssue {
   code:
     | "INVALID_FORMAT"
     | "INVALID_DATE"
+    | "HEADER_DATE_MISMATCH"
     | "INVALID_YEAR"
     | "MISSING_DATE"
     | "MISSING_TITLE"
@@ -183,6 +208,123 @@ export function formatSpanishDateLabel(month: number, day: number): string {
 export function isValidEphemerisYear(year: number | undefined): boolean {
   if (year === undefined) return true;
   return Number.isInteger(year) && year >= MIN_EPHEMERIS_YEAR && year <= MAX_EPHEMERIS_YEAR;
+}
+
+const WEEKDAY_INDEX_MAP: Readonly<Record<EphemerisWeekday, number>> = {
+  sunday: 0,
+  monday: 1,
+  tuesday: 2,
+  wednesday: 3,
+  thursday: 4,
+  friday: 5,
+  saturday: 6,
+};
+
+const WEEKDAY_LABEL_ES: Readonly<Record<EphemerisWeekday, string>> = {
+  sunday: "domingo",
+  monday: "lunes",
+  tuesday: "martes",
+  wednesday: "miércoles",
+  thursday: "jueves",
+  friday: "viernes",
+  saturday: "sábado",
+};
+
+const ORDINAL_LABEL_ES: Readonly<Record<number, string>> = {
+  1: "primer",
+  2: "segundo",
+  3: "tercer",
+  4: "cuarto",
+  5: "quinto",
+};
+
+export function isValidEphemerisRecurrence(
+  rule: EphemerisRecurrenceRule | undefined,
+): boolean {
+  if (!rule) return true;
+  if (rule.type !== "nth_weekday") return false;
+  if (!Number.isInteger(rule.month) || rule.month < 1 || rule.month > 12) return false;
+  if (!Number.isInteger(rule.ordinal) || rule.ordinal < 1 || rule.ordinal > 5) return false;
+  if (!(rule.weekday in WEEKDAY_INDEX_MAP)) return false;
+  if (rule.referenceYear !== undefined && !isValidEphemerisYear(rule.referenceYear)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Calcula de forma determinista (UTC puro, sin desfases locales) el N-ésimo día de la semana de un mes/año.
+ * Ej.: segundo domingo de abril 2027 -> 2027-04-11; 2028 -> 2028-04-09.
+ */
+export function resolveNthWeekdayDate(
+  year: number,
+  rule: Pick<EphemerisRecurrenceRule, "month" | "ordinal" | "weekday">,
+): { year: number; month: number; day: number; monthDay: string } | null {
+  if (!isValidEphemerisYear(year)) return null;
+  if (!Number.isInteger(rule.month) || rule.month < 1 || rule.month > 12) return null;
+  if (!Number.isInteger(rule.ordinal) || rule.ordinal < 1 || rule.ordinal > 5) return null;
+  const targetWd = WEEKDAY_INDEX_MAP[rule.weekday];
+  if (targetWd === undefined) return null;
+
+  const firstWd = new Date(Date.UTC(year, rule.month - 1, 1)).getUTCDay();
+  const offset = (targetWd - firstWd + 7) % 7;
+  const day = 1 + offset + (rule.ordinal - 1) * 7;
+  const maxDayInYearMonth = new Date(Date.UTC(year, rule.month, 0)).getUTCDate();
+  if (day < 1 || day > maxDayInYearMonth) return null;
+
+  return {
+    year,
+    month: rule.month,
+    day,
+    monthDay: formatMonthDay(rule.month, day),
+  };
+}
+
+export function formatRecurrenceLabelEs(rule: EphemerisRecurrenceRule): string {
+  const ord = ORDINAL_LABEL_ES[rule.ordinal] ?? `${rule.ordinal}.º`;
+  const wd = WEEKDAY_LABEL_ES[rule.weekday] ?? rule.weekday;
+  const monthName = (SPANISH_MONTH_NAMES[rule.month - 1] ?? `mes ${rule.month}`).toLowerCase();
+  return `${ord} ${wd} de ${monthName}`;
+}
+
+export function resolveEphemerisDateForYear(
+  record: { month: number; day: number; recurrence?: EphemerisRecurrenceRule },
+  targetYear: number,
+): {
+  month: number;
+  day: number;
+  monthDay: string;
+  isMovable: boolean;
+  effectiveYear?: number;
+} {
+  if (!record.recurrence) {
+    return {
+      month: record.month,
+      day: record.day,
+      monthDay: formatMonthDay(record.month, record.day),
+      isMovable: false,
+    };
+  }
+  const resolved = resolveNthWeekdayDate(targetYear, record.recurrence);
+  if (!resolved) {
+    return {
+      month: record.month,
+      day: record.day,
+      monthDay: formatMonthDay(record.month, record.day),
+      isMovable: true,
+    };
+  }
+  return {
+    month: resolved.month,
+    day: resolved.day,
+    monthDay: resolved.monthDay,
+    isMovable: true,
+    effectiveYear: targetYear,
+  };
+}
+
+export function ephemerisKindSortRank(kind: EphemerisKind | undefined): number {
+  return kind === "national_commemoration" ? 0 : 1;
 }
 
 /**
@@ -237,25 +379,150 @@ export function normalizeEphemerisBody(value: string): string {
     .trim();
 }
 
+const TITLE_ABBREVIATIONS = new Set([
+  "no",
+  "nro",
+  "num",
+  "sr",
+  "sra",
+  "dr",
+  "dra",
+  "ing",
+  "lic",
+  "gral",
+  "cmdte",
+  "prof",
+  "st",
+  "sta",
+  "ee",
+  "uu",
+  "p",
+  "pp",
+  "etc",
+  "vol",
+  "cap",
+  "art",
+]);
+
+/**
+ * Deriva un título determinista (<= 180 caracteres) a partir del texto literal
+ * sin inventar palabras ni truncar nunca el campo `text` original.
+ */
+export function deriveDeterministicEphemerisTitle(rawText: string): string {
+  const clean = normalizeEphemerisTitle(rawText);
+  if (clean.length <= MAX_EPHEMERIS_TITLE_LENGTH) {
+    return clean;
+  }
+
+  // 1) Preferir la primera oración completa (evitando cortar tras abreviaturas como "No." o "J.")
+  let bestSentenceEnd = -1;
+  for (let i = 20; i < Math.min(clean.length, MAX_EPHEMERIS_TITLE_LENGTH); i += 1) {
+    const ch = clean[i]!;
+    if ((ch === "." || ch === "!" || ch === "?") && clean[i + 1] === " ") {
+      const before = clean.slice(0, i);
+      const lastWordMatch = before.match(/([A-Za-zÁÉÍÓÚáéíóúÑñ]+)$/);
+      const lastWord = lastWordMatch ? lastWordMatch[1]!.toLowerCase() : "";
+      if (ch === "." && (lastWord.length === 1 || TITLE_ABBREVIATIONS.has(lastWord))) {
+        continue;
+      }
+      const nextChar = clean[i + 2] ?? "";
+      if (/[A-ZÁÉÍÓÚÑ0-9]/.test(nextChar)) {
+        bestSentenceEnd = i + 1;
+        break;
+      }
+    }
+  }
+  if (bestSentenceEnd >= 20 && bestSentenceEnd <= MAX_EPHEMERIS_TITLE_LENGTH) {
+    return clean.slice(0, bestSentenceEnd).trim();
+  }
+
+  // 2) Preferir cláusula inicial cerrada en ";" si es legible y cabe en 180 caracteres
+  const semicolonIdx = clean.indexOf(";");
+  if (semicolonIdx >= 40 && semicolonIdx <= MAX_EPHEMERIS_TITLE_LENGTH) {
+    return clean.slice(0, semicolonIdx).trim();
+  }
+
+  // 3) Último recurso: corte limpio en límite de palabra <= 177 + "..."
+  const maxPrefix = MAX_EPHEMERIS_TITLE_LENGTH - 3;
+  const slice = clean.slice(0, maxPrefix);
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= 40 ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[,;:.\-–—\s]+$/, "").trim()}...`;
+}
+
+/**
+ * Indica si conviene mostrar `title` separado de `text` en la interfaz.
+ * Evita duplicación visual cuando el título es igual o un prefijo determinista del texto.
+ */
+export function shouldShowSeparateEphemerisTitle(title: string, text: string): boolean {
+  const normTitle = normalizeEphemerisKeyText(title);
+  const normText = normalizeEphemerisKeyText(text);
+  if (!normTitle || normTitle === normText) return false;
+
+  const trimmedTitle = normalizeEphemerisTitle(title);
+  if (trimmedTitle.endsWith("...") || trimmedTitle.endsWith("…")) {
+    const withoutEllipsis = normalizeEphemerisKeyText(
+      trimmedTitle.replace(/(?:\.{3}|…)\s*$/, ""),
+    );
+    if (withoutEllipsis.length >= 20 && normText.startsWith(withoutEllipsis)) {
+      return false;
+    }
+  }
+
+  if (normTitle.length >= 40 && normText.startsWith(normTitle)) {
+    return false;
+  }
+
+  return true;
+}
+
 export function buildEphemerisStableKey(params: {
   month: number;
   day: number;
   year?: number;
+  kind?: EphemerisKind;
+  recurrence?: EphemerisRecurrenceRule;
   title: string;
 }): string {
+  const kind = params.kind ?? "ephemeris";
+  const normTitle = normalizeEphemerisKeyText(params.title);
+  if (kind === "national_commemoration") {
+    if (params.recurrence) {
+      const monthStr = String(params.recurrence.month).padStart(2, "0");
+      return `nat|nth:${monthStr}:${params.recurrence.ordinal}:${params.recurrence.weekday}|${normTitle}`;
+    }
+    return `nat|${formatMonthDay(params.month, params.day)}|${normTitle}`;
+  }
   const yearToken = params.year !== undefined ? String(params.year) : "";
-  return `${formatMonthDay(params.month, params.day)}|${yearToken}|${normalizeEphemerisKeyText(params.title)}`;
+  return `${formatMonthDay(params.month, params.day)}|${yearToken}|${normTitle}`;
 }
 
 export function serializeEphemerisContentCanonical(input: EphemerisNormalizedInput): string {
-  return JSON.stringify([
+  const base: unknown[] = [
     formatMonthDay(input.month, input.day),
     input.year ?? null,
     normalizeEphemerisTitle(input.title),
     normalizeEphemerisBody(input.text),
     input.source ? normalizeEphemerisTitle(input.source) : null,
     input.status,
-  ]);
+  ];
+  const kind = input.kind ?? "ephemeris";
+  // Conserva hash idéntico para registros históricos heredados (sin kind/recurrence)
+  if (kind !== "ephemeris" || input.recurrence) {
+    base.push(kind);
+    base.push(
+      input.recurrence
+        ? [
+            input.recurrence.type,
+            input.recurrence.month,
+            input.recurrence.ordinal,
+            input.recurrence.weekday,
+            input.recurrence.referenceYear ?? null,
+          ]
+        : null,
+    );
+  }
+  return JSON.stringify(base);
 }
 
 /**
@@ -280,11 +547,14 @@ export function sortKeyForYear(year: number | undefined): number {
 }
 
 /**
- * Orden determinista: mes asc -> día asc -> año histórico asc (sin año al final) -> título -> clave -> id.
+ * Orden determinista: mes asc -> día asc -> conmemoración nacional SIEMPRE primero ->
+ * año histórico asc (sin año al final) -> título -> clave -> id.
  */
 export function compareEphemerides(a: EphemerisSortable, b: EphemerisSortable): number {
   if (a.month !== b.month) return a.month - b.month;
   if (a.day !== b.day) return a.day - b.day;
+  const kindCmp = ephemerisKindSortRank(a.kind) - ephemerisKindSortRank(b.kind);
+  if (kindCmp !== 0) return kindCmp;
   const yearA = a.sortKeyYear ?? sortKeyForYear(a.year);
   const yearB = b.sortKeyYear ?? sortKeyForYear(b.year);
   if (yearA !== yearB) return yearA - yearB;
@@ -305,6 +575,8 @@ export function validateEphemerisInput(raw: {
   month: number;
   day: number;
   year?: number | null;
+  kind?: EphemerisKind;
+  recurrence?: EphemerisRecurrenceRule;
   title: string;
   text: string;
   source?: string | null;
@@ -315,6 +587,8 @@ export function validateEphemerisInput(raw: {
   const day = Number(raw.day);
   const year =
     raw.year === undefined || raw.year === null ? undefined : Number(raw.year);
+  const kind: EphemerisKind = raw.kind ?? "ephemeris";
+  const recurrence = raw.recurrence;
   const title = normalizeEphemerisTitle(raw.title ?? "");
   const text = normalizeEphemerisBody(raw.text ?? "");
   const sourceClean = raw.source ? normalizeEphemerisTitle(raw.source) : undefined;
@@ -330,6 +604,12 @@ export function validateEphemerisInput(raw: {
     errors.push(
       `Año histórico inválido (${String(raw.year)}). Debe ser un entero entre ${MIN_EPHEMERIS_YEAR} y ${MAX_EPHEMERIS_YEAR}.`,
     );
+  }
+  if (kind !== "ephemeris" && kind !== "national_commemoration") {
+    errors.push("Tipo de registro inválido.");
+  }
+  if (recurrence !== undefined && !isValidEphemerisRecurrence(recurrence)) {
+    errors.push("Regla de fecha móvil inválida.");
   }
   if (title.length < MIN_EPHEMERIS_TITLE_LENGTH) {
     errors.push(`El título debe tener al menos ${MIN_EPHEMERIS_TITLE_LENGTH} caracteres.`);
@@ -356,12 +636,14 @@ export function validateEphemerisInput(raw: {
     month,
     day,
     ...(year !== undefined ? { year } : {}),
+    kind,
+    ...(recurrence ? { recurrence } : {}),
     title,
     text,
     ...(source ? { source } : {}),
     status,
     monthDay: formatMonthDay(month, day),
-    stableKey: buildEphemerisStableKey({ month, day, year, title }),
+    stableKey: buildEphemerisStableKey({ month, day, year, kind, recurrence, title }),
     sortKeyYear: sortKeyForYear(year),
   };
   return { ok: true, errors: [], normalized };
@@ -478,20 +760,143 @@ function splitPipeLineRespectingEscape(line: string): string[] {
   return cols;
 }
 
+function stripDiacriticsLower(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function matchCalendarMonthHeader(
+  line: string,
+): { matched: true; month: number | null; rawMonth: string } | null {
+  const normalized = stripDiacriticsLower(line);
+  const match = normalized.match(/^efemerides\s+de\s+([a-zñ]+)\s*:?$/);
+  if (!match) return null;
+  const rawMonth = match[1]!;
+  const month = SPANISH_MONTH_LOOKUP[rawMonth] ?? null;
+  return { matched: true, month, rawMonth };
+}
+
+function matchCalendarDayHeader(
+  line: string,
+): { matched: true; day: number; month: number | null; rawMonth: string } | null {
+  const normalized = stripDiacriticsLower(line);
+  const match = normalized.match(/^dia\s+(\d{1,2})\s+de\s+([a-zñ]+)\s*:?$/);
+  if (!match) return null;
+  const day = Number(match[1]);
+  const rawMonth = match[2]!;
+  const month = SPANISH_MONTH_LOOKUP[rawMonth] ?? null;
+  return { matched: true, day, month, rawMonth };
+}
+
+const NATIONAL_COMMEMORATION_PREFIX_RE =
+  /^conmemoraci(?:o|ó)n(?:es)?\s+nacional(?:es)?\s*:\s*(.*)$/i;
+
+const ORDINAL_ES_LOOKUP: Readonly<Record<string, number>> = {
+  primer: 1,
+  primero: 1,
+  primera: 1,
+  segundo: 2,
+  segunda: 2,
+  tercer: 3,
+  tercero: 3,
+  tercera: 3,
+  cuarto: 4,
+  cuarta: 4,
+  quinto: 5,
+  quinta: 5,
+};
+
+const WEEKDAY_ES_LOOKUP: Readonly<Record<string, EphemerisWeekday>> = {
+  domingo: "sunday",
+  lunes: "monday",
+  martes: "tuesday",
+  miercoles: "wednesday",
+  jueves: "thursday",
+  viernes: "friday",
+  sabado: "saturday",
+};
+
+/**
+ * Extrae una regla de fecha móvil española (ej. "segundo domingo de abril; fecha de 2027").
+ */
+export function parseMovableDateRuleFromText(
+  rawText: string,
+): EphemerisRecurrenceRule | undefined {
+  const normalized = stripDiacriticsLower(rawText);
+  const match = normalized.match(
+    /\b(primer|primero|primera|segundo|segunda|tercer|tercero|tercera|cuarto|cuarta|quinto|quinta)\s+(domingo|lunes|martes|miercoles|jueves|viernes|sabado)\s+de\s+([a-zñ]+)(?:\s*;\s*fecha\s+de\s+(\d{4}))?/,
+  );
+  if (!match) return undefined;
+  const ordinal = ORDINAL_ES_LOOKUP[match[1]!];
+  const weekday = WEEKDAY_ES_LOOKUP[match[2]!];
+  const month = SPANISH_MONTH_LOOKUP[match[3]!];
+  if (!ordinal || !weekday || !month) return undefined;
+  const referenceYear = match[4] ? Number(match[4]) : undefined;
+  if (referenceYear !== undefined && !isValidEphemerisYear(referenceYear)) {
+    return undefined;
+  }
+  return {
+    type: "nth_weekday",
+    month,
+    ordinal,
+    weekday,
+    ...(referenceYear !== undefined ? { referenceYear } : {}),
+  };
+}
+
+function matchNationalCommemorationLine(line: string): { matched: true; body: string } | null {
+  const match = line.match(NATIONAL_COMMEMORATION_PREFIX_RE);
+  if (!match) return null;
+  return { matched: true, body: (match[1] ?? "").trim() };
+}
+
 export function detectEphemeridesTxtFormat(rawText: string): DetectedEphemerisTxtFormat {
   const cleaned = rawText.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
   const lines = cleaned.split("\n");
   let pipeHits = 0;
   let blockHits = 0;
+  let calendarMonthHits = 0;
+  let calendarDayHits = 0;
+  let commemorationHits = 0;
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
+    const monthHeader = matchCalendarMonthHeader(trimmed);
+    if (monthHeader?.month) {
+      calendarMonthHits += 1;
+      continue;
+    }
+    const dayHeader = matchCalendarDayHeader(trimmed);
+    if (dayHeader?.month) {
+      calendarDayHits += 1;
+      continue;
+    }
+    if (matchNationalCommemorationLine(trimmed)) {
+      commemorationHits += 1;
+      continue;
+    }
     if (matchBlockField(trimmed)) {
       blockHits += 1;
     } else if (splitPipeLineRespectingEscape(trimmed).length >= 4) {
       pipeHits += 1;
     }
+  }
+
+  const calendarHits = calendarMonthHits + calendarDayHits + commemorationHits;
+  if (
+    (calendarDayHits > 0 || commemorationHits > 0) &&
+    calendarHits >= blockHits &&
+    calendarHits >= pipeHits
+  ) {
+    return "calendar_es";
+  }
+  if (calendarMonthHits > 0 && blockHits === 0 && pipeHits === 0) {
+    return "calendar_es";
   }
 
   if (pipeHits === 0 && blockHits === 0) {
@@ -502,6 +907,243 @@ export function detectEphemeridesTxtFormat(rawText: string): DetectedEphemerisTx
     return hasAnyContent ? "pipe" : "empty";
   }
   return blockHits >= pipeHits ? "blocks" : "pipe";
+}
+
+function parseCalendarEsContent(
+  lines: string[],
+  defaultStatus: EphemerisStatus,
+): Omit<EphemerisParseResult, "detectedFormat"> {
+  const items: ParsedEphemerisEntry[] = [];
+  const errors: EphemerisParseIssue[] = [];
+  const warnings: EphemerisParseIssue[] = [];
+  const seenKeys = new Map<string, string>();
+  let totalBlocksOrLines = 0;
+  let skippedIdenticalInFile = 0;
+
+  let currentMonthHeader: number | null = null;
+  let currentDayMonth: number | null = null;
+  let currentDay: number | null = null;
+  let dayValid = false;
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const lineNum = idx + 1;
+    const rawLine = lines[idx]!;
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+
+    // 1) Encabezado mensual: "Efemérides de Enero"
+    const monthHeader = matchCalendarMonthHeader(trimmed);
+    if (monthHeader) {
+      if (!monthHeader.month) {
+        currentMonthHeader = null;
+        currentDayMonth = null;
+        currentDay = null;
+        dayValid = false;
+        errors.push({
+          line: lineNum,
+          code: "INVALID_DATE",
+          message: `Mes no reconocido en encabezado "${trimmed}".`,
+          rawLine: trimmed.slice(0, 140),
+        });
+      } else {
+        currentMonthHeader = monthHeader.month;
+        currentDayMonth = null;
+        currentDay = null;
+        dayValid = false;
+      }
+      continue;
+    }
+
+    // 2) Encabezado diario: "Día 1 de enero:" (acepta 29 de febrero)
+    const dayHeader = matchCalendarDayHeader(trimmed);
+    if (dayHeader) {
+      if (!dayHeader.month || !isValidEphemerisDate(dayHeader.month, dayHeader.day)) {
+        dayValid = false;
+        currentDayMonth = null;
+        currentDay = null;
+        errors.push({
+          line: lineNum,
+          code: "INVALID_DATE",
+          message: `Fecha inválida en encabezado "${trimmed}". Verifica mes y día (incluye 29 de febrero).`,
+          rawLine: trimmed.slice(0, 140),
+        });
+        continue;
+      }
+
+      if (currentMonthHeader !== null && dayHeader.month !== currentMonthHeader) {
+        dayValid = false;
+        currentDayMonth = null;
+        currentDay = null;
+        errors.push({
+          line: lineNum,
+          code: "HEADER_DATE_MISMATCH",
+          message: `El encabezado "${trimmed}" no coincide con el mes activo (${SPANISH_MONTH_NAMES[currentMonthHeader - 1]}).`,
+          rawLine: trimmed.slice(0, 140),
+        });
+        continue;
+      }
+
+      currentDayMonth = dayHeader.month;
+      currentDay = dayHeader.day;
+      dayValid = true;
+      continue;
+    }
+
+    // 3) Línea de efeméride (requiere encabezado diario válido activo)
+    if (!dayValid || currentDayMonth === null || currentDay === null) {
+      errors.push({
+        line: lineNum,
+        code: "MISSING_DATE",
+        message: `Entrada sin encabezado diario válido previo (esperado "Día N de mes:").`,
+        rawLine: trimmed.slice(0, 140),
+      });
+      continue;
+    }
+
+    totalBlocksOrLines += 1;
+
+    let resolvedKind: EphemerisKind = "ephemeris";
+    let resolvedRecurrence: EphemerisRecurrenceRule | undefined;
+    let resolvedYear: number | undefined;
+    let descriptionRaw = trimmed;
+
+    // 3a) Prefijo explícito: "Conmemoraciones Nacionales: ..."
+    const commMatch = matchNationalCommemorationLine(trimmed);
+    if (commMatch) {
+      if (!commMatch.body) {
+        errors.push({
+          line: lineNum,
+          code: "MISSING_TEXT",
+          message: `Falta el texto después de "Conmemoraciones Nacionales:".`,
+          rawLine: trimmed.slice(0, 140),
+        });
+        continue;
+      }
+      resolvedKind = "national_commemoration";
+      descriptionRaw = commMatch.body;
+      const movableRule = parseMovableDateRuleFromText(descriptionRaw);
+      if (movableRule) {
+        if (movableRule.month !== currentDayMonth) {
+          errors.push({
+            line: lineNum,
+            code: "HEADER_DATE_MISMATCH",
+            message: `La regla de fecha móvil (${formatRecurrenceLabelEs(movableRule)}) no coincide con el encabezado del día (${formatSpanishDateLabel(currentDayMonth, currentDay)}).`,
+            rawLine: trimmed.slice(0, 140),
+          });
+          continue;
+        }
+        if (movableRule.referenceYear !== undefined) {
+          const checkDate = resolveNthWeekdayDate(movableRule.referenceYear, movableRule);
+          if (!checkDate || checkDate.month !== currentDayMonth || checkDate.day !== currentDay) {
+            errors.push({
+              line: lineNum,
+              code: "HEADER_DATE_MISMATCH",
+              message: `La regla "${formatRecurrenceLabelEs(movableRule)}" en ${movableRule.referenceYear} cae el ${checkDate ? formatSpanishDateLabel(checkDate.month, checkDate.day) : "fecha inválida"}, no el ${formatSpanishDateLabel(currentDayMonth, currentDay)}.`,
+              rawLine: trimmed.slice(0, 140),
+            });
+            continue;
+          }
+        }
+        resolvedRecurrence = movableRule;
+      }
+    } else {
+      // 3b) Efeméride histórica con año opcional ("AAAA: ...")
+      const yearMatch = trimmed.match(/^(-?\d+)\s*:\s*(.*)$/);
+      if (yearMatch) {
+        const yearNum = Number(yearMatch[1]);
+        const rest = (yearMatch[2] ?? "").trim();
+        if (!isValidEphemerisYear(yearNum)) {
+          errors.push({
+            line: lineNum,
+            code: "INVALID_YEAR",
+            message: `Año histórico inválido "${yearMatch[1]}". Debe ser un entero entre ${MIN_EPHEMERIS_YEAR} y ${MAX_EPHEMERIS_YEAR}.`,
+            rawLine: trimmed.slice(0, 140),
+          });
+          continue;
+        }
+        if (!rest) {
+          errors.push({
+            line: lineNum,
+            code: "MISSING_TEXT",
+            message: `Falta la descripción después del año "${yearMatch[1]}:".`,
+            rawLine: trimmed.slice(0, 140),
+          });
+          continue;
+        }
+        resolvedYear = yearNum;
+        descriptionRaw = rest;
+      }
+    }
+
+    const derivedTitle = deriveDeterministicEphemerisTitle(descriptionRaw);
+    const validation = validateEphemerisInput({
+      month: currentDayMonth,
+      day: currentDay,
+      year: resolvedYear,
+      kind: resolvedKind,
+      recurrence: resolvedRecurrence,
+      title: derivedTitle,
+      text: descriptionRaw,
+      status: defaultStatus,
+    });
+
+    if (!validation.ok || !validation.normalized) {
+      const firstErr = validation.errors[0] ?? "Registro inválido.";
+      errors.push({
+        line: lineNum,
+        code: firstErr.includes("texto")
+          ? descriptionRaw.trim().length === 0
+            ? "MISSING_TEXT"
+            : "LENGTH_EXCEEDED"
+          : firstErr.includes("título")
+            ? "LENGTH_EXCEEDED"
+            : "INVALID_FORMAT",
+        message: firstErr,
+        rawLine: trimmed.slice(0, 140),
+      });
+      continue;
+    }
+
+    const entry = validation.normalized;
+    const canonical = serializeEphemerisContentCanonical(entry);
+    const prevCanonical = seenKeys.get(entry.stableKey);
+    if (prevCanonical !== undefined) {
+      if (prevCanonical === canonical) {
+        skippedIdenticalInFile += 1;
+        warnings.push({
+          line: lineNum,
+          code: "DUPLICATE_IN_FILE_IDENTICAL",
+          message: `Registro idéntico duplicado en el archivo (${formatSpanishDateLabel(entry.month, entry.day)}${entry.year ? ` de ${entry.year}` : ""}): se omitirá.`,
+        });
+      } else {
+        errors.push({
+          line: lineNum,
+          code: "DUPLICATE_IN_FILE_CONFLICT",
+          message: `Clave duplicada con distinto contenido dentro del mismo TXT (${formatSpanishDateLabel(entry.month, entry.day)} · "${entry.title}"). Corrige el archivo antes de importar.`,
+        });
+      }
+      continue;
+    }
+
+    seenKeys.set(entry.stableKey, canonical);
+    items.push({
+      lineNumber: lineNum,
+      month: entry.month,
+      day: entry.day,
+      monthDay: entry.monthDay,
+      ...(entry.year !== undefined ? { year: entry.year } : {}),
+      kind: entry.kind,
+      ...(entry.recurrence ? { recurrence: entry.recurrence } : {}),
+      title: entry.title,
+      text: entry.text,
+      ...(entry.source ? { source: entry.source } : {}),
+      stableKey: entry.stableKey,
+      sortKeyYear: entry.sortKeyYear,
+      status: entry.status,
+    });
+  }
+
+  return { items, errors, warnings, totalBlocksOrLines, skippedIdenticalInFile };
 }
 
 function parsePipeContent(
@@ -626,6 +1268,7 @@ function parsePipeContent(
       day: entry.day,
       monthDay: entry.monthDay,
       ...(entry.year !== undefined ? { year: entry.year } : {}),
+      kind: entry.kind,
       title: entry.title,
       text: entry.text,
       ...(entry.source ? { source: entry.source } : {}),
@@ -868,6 +1511,7 @@ function parseBlockContent(
       day: entry.day,
       monthDay: entry.monthDay,
       ...(entry.year !== undefined ? { year: entry.year } : {}),
+      kind: entry.kind,
       title: entry.title,
       text: entry.text,
       ...(entry.source ? { source: entry.source } : {}),
@@ -934,9 +1578,11 @@ export function parseEphemeridesTxt(
 
   const lines = normalizedText.split("\n");
   const result =
-    detectedFormat === "blocks"
-      ? parseBlockContent(lines, defaultStatus)
-      : parsePipeContent(lines, defaultStatus);
+    detectedFormat === "calendar_es"
+      ? parseCalendarEsContent(lines, defaultStatus)
+      : detectedFormat === "blocks"
+        ? parseBlockContent(lines, defaultStatus)
+        : parsePipeContent(lines, defaultStatus);
 
   if (result.items.length > MAX_EPHEMERIS_IMPORT_BATCH) {
     result.errors.push({
@@ -956,6 +1602,33 @@ export function parseEphemeridesTxt(
 /**
  * Plantillas descargables de referencia (NO se escriben automáticamente en la base de datos).
  */
+export const SAMPLE_EPHEMERIDES_CALENDAR_ES_TXT = `# Muestra de formato CALENDARIO ANUAL en español (UTF-8)
+# Encabezados de mes: "Efemérides de Enero".."Diciembre".
+# Encabezados de día: "Día 1 de enero:" (acepta "29 de febrero").
+# Conmemoración nacional prioritaria: "Conmemoraciones Nacionales: ..." (siempre va primero ese día).
+# Fechas móviles reconocidas automáticamente: ej. "(segundo domingo de abril; fecha de 2027)".
+# Entradas históricas con año ("1853: Descripción...") o sin año ("Conmemoración...").
+# Reemplaza estos ejemplos ilustrativos por los datos reales antes de importar.
+
+Efemérides de Enero
+
+Día 28 de enero:
+Conmemoraciones Nacionales: Ejemplo ilustrativo — Natalicio del Héroe Nacional José Martí.
+1853: Ejemplo ilustrativo — Natalicio de José Martí en La Habana.
+Conmemoración ilustrativa sin año histórico asignado (aparece al final del día).
+
+Efemérides de Febrero
+
+Día 29 de febrero:
+Ejemplo ilustrativo para comprobar el soporte permanente del 29 de febrero sin año.
+
+Efemérides de Abril
+
+Día 11 de abril:
+Conmemoraciones Nacionales: Ejemplo ilustrativo de fecha móvil (segundo domingo de abril; fecha de 2027).
+1895: Ejemplo ilustrativo de efeméride histórica bajo la misma fecha.
+`;
+
 export const SAMPLE_EPHEMERIDES_BLOCKS_TXT = `# Muestra de formato en BLOQUES para efemérides cubanas (UTF-8)
 # Etiquetas admitidas: DD/MM: (o FECHA:), AÑO: (opcional), TÍTULO:, TEXTO: (multilínea), FUENTE: (opcional).
 # Separa cada efeméride con --- (o línea en blanco). Admite 29/02 y varias efemérides por fecha.

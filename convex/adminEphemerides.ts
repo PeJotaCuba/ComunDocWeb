@@ -1,7 +1,11 @@
 import { ConvexError, v } from "convex/values";
 import { mutation, query } from "./_generated/server";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
-import { contentStatusValidator } from "./schema";
+import {
+  contentStatusValidator,
+  ephemerisKindValidator,
+  ephemerisRecurrenceValidator,
+} from "./schema";
 import { requireAdminSession, requirePrivilegedMutation } from "./lib/authGuard";
 import {
   compareEphemerides,
@@ -14,6 +18,8 @@ import {
   MAX_EPHEMERIS_IMPORT_BATCH,
   normalizeEphemerisKeyText,
   validateEphemerisInput,
+  type EphemerisKind,
+  type EphemerisRecurrenceRule,
   type EphemerisStatus,
 } from "./lib/ephemeridesRules";
 
@@ -21,6 +27,8 @@ const ephemerisImportItemValidator = v.object({
   month: v.number(),
   day: v.number(),
   year: v.optional(v.number()),
+  kind: v.optional(ephemerisKindValidator),
+  recurrence: v.optional(ephemerisRecurrenceValidator),
   title: v.string(),
   text: v.string(),
   source: v.optional(v.string()),
@@ -87,6 +95,8 @@ async function readAdminSummary(ctx: QueryCtx) {
   let publishedCount = 0;
   let draftCount = 0;
   let archivedCount = 0;
+  let commemorationCount = 0;
+  let historicalCount = 0;
 
   for (const row of allRows) {
     if (row.month >= 1 && row.month <= 12) {
@@ -96,6 +106,8 @@ async function readAdminSummary(ctx: QueryCtx) {
     if (row.status === "publicado") publishedCount += 1;
     else if (row.status === "borrador") draftCount += 1;
     else if (row.status === "archivado") archivedCount += 1;
+    if (row.kind === "national_commemoration") commemorationCount += 1;
+    else historicalCount += 1;
   }
 
   return {
@@ -104,6 +116,8 @@ async function readAdminSummary(ctx: QueryCtx) {
     publishedCount,
     draftCount,
     archivedCount,
+    commemorationCount,
+    historicalCount,
     countsByMonth,
     daysCoveredCount: daysCovered.size,
     todayHavana: getHavanaCivilDate(),
@@ -246,6 +260,8 @@ export const createEphemeris = mutation({
     month: v.number(),
     day: v.number(),
     year: v.optional(v.number()),
+    kind: v.optional(ephemerisKindValidator),
+    recurrence: v.optional(ephemerisRecurrenceValidator),
     title: v.string(),
     text: v.string(),
     source: v.optional(v.string()),
@@ -263,6 +279,8 @@ export const createEphemeris = mutation({
       month: args.month,
       day: args.day,
       year: args.year,
+      kind: args.kind,
+      recurrence: args.recurrence,
       title: args.title,
       text: args.text,
       source: args.source,
@@ -294,6 +312,8 @@ export const createEphemeris = mutation({
       day: entry.day,
       monthDay: entry.monthDay,
       ...(entry.year !== undefined ? { year: entry.year } : {}),
+      ...(entry.kind !== "ephemeris" ? { kind: entry.kind } : {}),
+      ...(entry.recurrence ? { recurrence: entry.recurrence } : {}),
       title: entry.title,
       text: entry.text,
       ...(entry.source ? { source: entry.source } : {}),
@@ -322,6 +342,8 @@ export const updateEphemeris = mutation({
     month: v.number(),
     day: v.number(),
     year: v.optional(v.number()),
+    kind: v.optional(ephemerisKindValidator),
+    recurrence: v.optional(ephemerisRecurrenceValidator),
     title: v.string(),
     text: v.string(),
     source: v.optional(v.string()),
@@ -347,6 +369,8 @@ export const updateEphemeris = mutation({
       month: args.month,
       day: args.day,
       year: args.year,
+      kind: args.kind ?? existing.kind,
+      recurrence: args.recurrence,
       title: args.title,
       text: args.text,
       source: args.source,
@@ -378,6 +402,8 @@ export const updateEphemeris = mutation({
       day: entry.day,
       monthDay: entry.monthDay,
       year: entry.year,
+      kind: entry.kind !== "ephemeris" ? entry.kind : undefined,
+      recurrence: entry.recurrence,
       title: entry.title,
       text: entry.text,
       source: entry.source,
@@ -507,6 +533,8 @@ export const importEphemeridesBatch = mutation({
       day: number;
       monthDay: string;
       year?: number;
+      kind: EphemerisKind;
+      recurrence?: EphemerisRecurrenceRule;
       title: string;
       text: string;
       source?: string;
@@ -523,6 +551,8 @@ export const importEphemeridesBatch = mutation({
         month: raw.month,
         day: raw.day,
         year: raw.year,
+        kind: raw.kind,
+        recurrence: raw.recurrence,
         title: raw.title,
         text: raw.text,
         source: raw.source,
@@ -594,6 +624,8 @@ export const importEphemeridesBatch = mutation({
           day: item.day,
           monthDay: item.monthDay,
           ...(item.year !== undefined ? { year: item.year } : {}),
+          ...(item.kind !== "ephemeris" ? { kind: item.kind } : {}),
+          ...(item.recurrence ? { recurrence: item.recurrence } : {}),
           title: item.title,
           text: item.text,
           ...(item.source ? { source: item.source } : {}),
@@ -619,6 +651,8 @@ export const importEphemeridesBatch = mutation({
             day: item.day,
             monthDay: item.monthDay,
             ...(item.year !== undefined ? { year: item.year } : {}),
+            ...(item.kind !== "ephemeris" ? { kind: item.kind } : {}),
+            ...(item.recurrence ? { recurrence: item.recurrence } : {}),
             title: item.title,
             text: item.text,
             ...(item.source ? { source: item.source } : {}),
@@ -639,6 +673,8 @@ export const importEphemeridesBatch = mutation({
             day: item.day,
             monthDay: item.monthDay,
             year: item.year,
+            kind: item.kind !== "ephemeris" ? item.kind : undefined,
+            recurrence: item.recurrence,
             title: item.title,
             text: item.text,
             source: item.source,

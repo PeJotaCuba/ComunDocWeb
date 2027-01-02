@@ -47,6 +47,8 @@ export async function computeEphemerisImportPreview(params: {
       month: entry.month,
       day: entry.day,
       year: entry.year,
+      kind: entry.kind,
+      recurrence: entry.recurrence,
       title: entry.title,
       text: entry.text,
       source: entry.source,

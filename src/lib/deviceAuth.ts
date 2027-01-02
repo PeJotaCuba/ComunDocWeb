@@ -928,6 +928,19 @@ export function createDeviceAuthService(params: {
           text: item.text,
         };
         if (item.year !== undefined) cleaned.year = item.year;
+        if (item.kind !== undefined) cleaned.kind = item.kind;
+        if (item.recurrence !== undefined) {
+          const rec: Record<string, unknown> = {
+            type: item.recurrence.type,
+            month: item.recurrence.month,
+            ordinal: item.recurrence.ordinal,
+            weekday: item.recurrence.weekday,
+          };
+          if (item.recurrence.referenceYear !== undefined) {
+            rec.referenceYear = item.recurrence.referenceYear;
+          }
+          cleaned.recurrence = rec;
+        }
         if (item.source !== undefined && item.source.trim().length > 0) {
           cleaned.source = item.source;
         }

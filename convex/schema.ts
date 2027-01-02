@@ -80,6 +80,29 @@ export const deviceChallengePurposeValidator = v.union(
   v.literal("recover"),
 );
 
+export const ephemerisKindValidator = v.union(
+  v.literal("ephemeris"),
+  v.literal("national_commemoration"),
+);
+
+export const ephemerisWeekdayValidator = v.union(
+  v.literal("sunday"),
+  v.literal("monday"),
+  v.literal("tuesday"),
+  v.literal("wednesday"),
+  v.literal("thursday"),
+  v.literal("friday"),
+  v.literal("saturday"),
+);
+
+export const ephemerisRecurrenceValidator = v.object({
+  type: v.literal("nth_weekday"),
+  month: v.number(),
+  ordinal: v.number(),
+  weekday: ephemerisWeekdayValidator,
+  referenceYear: v.optional(v.number()),
+});
+
 /**
  * Esquema exclusivo de ComunDoc en Convex.
  * Privacidad por diseño: NO existen tablas ni campos para lectores, cuentas de usuario,
@@ -273,13 +296,16 @@ export default defineSchema({
     .index("by_speaker_id", ["speakerId"])
     .index("by_updated_at", ["updatedAt"]),
 
-  // Efemérides cubanas diarias (carrusel de Inicio / Novedades en Android).
+  // Efemérides y Conmemoraciones cubanas diarias (carrusel de Inicio / Novedades en Android).
   // Fecha civil independiente de zona horaria UTC (selección en America/Havana).
+  // Campos `kind` y `recurrence` son opcionales para compatibilidad total con datos/APKs previos.
   ephemerides: defineTable({
     month: v.number(),
     day: v.number(),
     monthDay: v.string(),
     year: v.optional(v.number()),
+    kind: v.optional(ephemerisKindValidator),
+    recurrence: v.optional(ephemerisRecurrenceValidator),
     title: v.string(),
     text: v.string(),
     source: v.optional(v.string()),

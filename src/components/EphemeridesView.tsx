@@ -20,6 +20,7 @@ import {
   computeEphemerisImportPreview,
   downloadUtf8TxtFile,
   formatMonthDay,
+  formatRecurrenceLabelEs,
   formatSpanishDateLabel,
   getHavanaCivilDate,
   getMaxDaysInMonth,
@@ -28,8 +29,11 @@ import {
   MAX_EPHEMERIS_TEXT_LENGTH,
   MAX_EPHEMERIS_TITLE_LENGTH,
   parseEphemeridesTxt,
+  resolveEphemerisDateForYear,
   SAMPLE_EPHEMERIDES_BLOCKS_TXT,
+  SAMPLE_EPHEMERIDES_CALENDAR_ES_TXT,
   SAMPLE_EPHEMERIDES_PIPE_TXT,
+  shouldShowSeparateEphemerisTitle,
   SPANISH_MONTH_NAMES,
   validateEphemerisInput,
   type EphemerisImportPreviewSummary,
@@ -38,7 +42,9 @@ import {
 import type {
   CreateEphemerisArgs,
   EphemerisImportMode,
+  EphemerisKind,
   EphemerisRecord,
+  EphemerisRecurrenceRule,
   EphemerisStatus,
   EphemerisSummary,
   ImportEphemeridesBatchArgs,
@@ -71,6 +77,8 @@ interface EditorFormState {
   month: number;
   day: number;
   yearText: string;
+  kind: EphemerisKind;
+  recurrence?: EphemerisRecurrenceRule;
   title: string;
   text: string;
   source: string;
@@ -111,6 +119,7 @@ export function EphemeridesView({
   );
 
   const [tab, setTab] = useState<'browse' | 'import'>('browse');
+  const [viewYear, setViewYear] = useState<number>(havanaToday.year);
   const [selectedMonth, setSelectedMonth] = useState<number>(havanaToday.month);
   const [selectedDay, setSelectedDay] = useState<number | 'all'>(havanaToday.day);
   const [statusFilter, setStatusFilter] = useState<EphemerisStatus | ''>('');
@@ -123,6 +132,7 @@ export function EphemeridesView({
     month: havanaToday.month,
     day: havanaToday.day,
     yearText: '',
+    kind: 'ephemeris',
     title: '',
     text: '',
     source: '',
@@ -158,16 +168,44 @@ export function EphemeridesView({
   const [importError, setImportError] = useState<string | null>(null);
   const [pendingReplaceConfirm, setPendingReplaceConfirm] = useState(false);
 
+  const yearOptions = useMemo(
+    () => [
+      havanaToday.year,
+      havanaToday.year + 1,
+      havanaToday.year + 2,
+      havanaToday.year + 3,
+    ],
+    [havanaToday.year]
+  );
+
+  // Resolver fechas móviles para el año civil seleccionado (sin mutar el registro original)
+  const resolvedEntries = useMemo(
+    () =>
+      records.map((rec) => {
+        const resolved = resolveEphemerisDateForYear(rec, viewYear);
+        return {
+          rec,
+          resolved,
+          sortKey: {
+            ...rec,
+            month: resolved.month,
+            day: resolved.day,
+          },
+        };
+      }),
+    [records, viewYear]
+  );
+
   // Cobertura por día dentro del mes seleccionado
   const dayCountsInMonth = useMemo(() => {
     const map: Record<number, number> = {};
-    for (const rec of records) {
-      if (rec.month === selectedMonth) {
-        map[rec.day] = (map[rec.day] ?? 0) + 1;
+    for (const entry of resolvedEntries) {
+      if (entry.resolved.month === selectedMonth) {
+        map[entry.resolved.day] = (map[entry.resolved.day] ?? 0) + 1;
       }
     }
     return map;
-  }, [records, selectedMonth]);
+  }, [resolvedEntries, selectedMonth]);
 
   const maxDaysSelectedMonth = getMaxDaysInMonth(selectedMonth);
 
@@ -178,23 +216,30 @@ export function EphemeridesView({
     }
   }, [selectedDay, maxDaysSelectedMonth]);
 
-  // Filtrado determinista (año ascendente, sin año al final)
-  const filteredRecords = useMemo(() => {
+  // Filtrado determinista (conmemoraciones nacionales primero; luego año ascendente, sin año al final)
+  const filteredEntries = useMemo(() => {
     const q = searchQuery
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '')
       .toLowerCase()
       .trim();
 
-    return records
-      .filter((rec) => {
+    return resolvedEntries
+      .filter(({ rec, resolved }) => {
         if (q.length === 0) {
-          if (rec.month !== selectedMonth) return false;
-          if (selectedDay !== 'all' && rec.day !== selectedDay) return false;
+          if (resolved.month !== selectedMonth) return false;
+          if (selectedDay !== 'all' && resolved.day !== selectedDay) return false;
         }
         if (statusFilter && rec.status !== statusFilter) return false;
         if (q.length > 0) {
-          const hay = `${rec.title} ${rec.text} ${rec.source ?? ''} ${rec.year ?? ''} ${rec.monthDay}`
+          const kindLabel =
+            rec.kind === 'national_commemoration'
+              ? 'conmemoracion nacional conmemoraciones'
+              : 'efemeride historica';
+          const recurrenceLabel = rec.recurrence
+            ? formatRecurrenceLabelEs(rec.recurrence)
+            : '';
+          const hay = `${rec.title} ${rec.text} ${rec.source ?? ''} ${rec.year ?? ''} ${resolved.monthDay} ${kindLabel} ${recurrenceLabel}`
             .normalize('NFD')
             .replace(/[\u0300-\u036f]/g, '')
             .toLowerCase();
@@ -202,31 +247,39 @@ export function EphemeridesView({
         }
         return true;
       })
-      .sort(compareEphemerides);
-  }, [records, selectedMonth, selectedDay, statusFilter, searchQuery]);
+      .sort((a, b) => compareEphemerides(a.sortKey, b.sortKey));
+  }, [resolvedEntries, selectedMonth, selectedDay, statusFilter, searchQuery]);
 
   // Registros publicados visibles en la vista previa móvil del día seleccionado
   const previewDay = selectedDay === 'all' ? havanaToday.day : selectedDay;
   const previewMonth = selectedDay === 'all' ? havanaToday.month : selectedMonth;
-  const previewItems = useMemo(() => {
+  const previewEntries = useMemo(() => {
     const safeDay = Math.min(previewDay, getMaxDaysInMonth(previewMonth));
-    return records
+    return resolvedEntries
       .filter(
-        (r) =>
-          r.status === 'publicado' &&
-          r.month === previewMonth &&
-          r.day === safeDay
+        ({ rec, resolved }) =>
+          rec.status === 'publicado' &&
+          resolved.month === previewMonth &&
+          resolved.day === safeDay
       )
-      .sort(compareEphemerides);
-  }, [records, previewMonth, previewDay]);
+      .sort((a, b) => compareEphemerides(a.sortKey, b.sortKey));
+  }, [resolvedEntries, previewMonth, previewDay]);
 
   useEffect(() => {
     setPreviewSlideIndex(0);
-  }, [previewMonth, previewDay, previewItems.length]);
+  }, [previewMonth, previewDay, viewYear, previewEntries.length]);
 
-  const activePreviewItem =
-    previewItems[Math.min(previewSlideIndex, Math.max(previewItems.length - 1, 0))] ??
-    null;
+  const activePreviewEntry =
+    previewEntries[
+      Math.min(previewSlideIndex, Math.max(previewEntries.length - 1, 0))
+    ] ?? null;
+
+  const commemorationCount = useMemo(
+    () =>
+      summary?.commemorationCount ??
+      records.filter((r) => r.kind === 'national_commemoration').length,
+    [summary?.commemorationCount, records]
+  );
 
   // Parseo reactivo del TXT
   const parseResult = useMemo(
@@ -338,6 +391,8 @@ export function EphemeridesView({
       month: selectedMonth,
       day: selectedDay === 'all' ? havanaToday.day : selectedDay,
       yearText: '',
+      kind: 'ephemeris',
+      recurrence: undefined,
       title: '',
       text: '',
       source: '',
@@ -353,6 +408,8 @@ export function EphemeridesView({
       month: record.month,
       day: record.day,
       yearText: record.year !== undefined ? String(record.year) : '',
+      kind: record.kind ?? 'ephemeris',
+      recurrence: record.recurrence,
       title: record.title,
       text: record.text,
       source: record.source ?? '',
@@ -367,8 +424,11 @@ export function EphemeridesView({
 
     const yearTrimmed = editorForm.yearText.trim();
     const parsedYear =
-      yearTrimmed.length === 0 ? undefined : Number(yearTrimmed);
+      editorForm.kind === 'national_commemoration' || yearTrimmed.length === 0
+        ? undefined
+        : Number(yearTrimmed);
     if (
+      editorForm.kind !== 'national_commemoration' &&
       yearTrimmed.length > 0 &&
       (!/^\d{1,4}$/.test(yearTrimmed) || !isValidEphemerisYear(parsedYear))
     ) {
@@ -380,6 +440,8 @@ export function EphemeridesView({
       month: editorForm.month,
       day: editorForm.day,
       year: parsedYear,
+      kind: editorForm.kind,
+      recurrence: editorForm.recurrence,
       title: editorForm.title,
       text: editorForm.text,
       source: editorForm.source,
@@ -399,6 +461,8 @@ export function EphemeridesView({
           month: normalized.month,
           day: normalized.day,
           ...(normalized.year !== undefined ? { year: normalized.year } : {}),
+          kind: normalized.kind,
+          ...(normalized.recurrence ? { recurrence: normalized.recurrence } : {}),
           title: normalized.title,
           text: normalized.text,
           ...(normalized.source ? { source: normalized.source } : {}),
@@ -409,6 +473,8 @@ export function EphemeridesView({
           month: normalized.month,
           day: normalized.day,
           ...(normalized.year !== undefined ? { year: normalized.year } : {}),
+          kind: normalized.kind,
+          ...(normalized.recurrence ? { recurrence: normalized.recurrence } : {}),
           title: normalized.title,
           text: normalized.text,
           ...(normalized.source ? { source: normalized.source } : {}),
@@ -472,6 +538,8 @@ export function EphemeridesView({
           month: item.month,
           day: item.day,
           ...(item.year !== undefined ? { year: item.year } : {}),
+          kind: item.kind,
+          ...(item.recurrence ? { recurrence: item.recurrence } : {}),
           title: item.title,
           text: item.text,
           ...(item.source ? { source: item.source } : {}),
@@ -521,14 +589,16 @@ export function EphemeridesView({
             Carrusel diario · Inicio de ComunDoc Android ({havanaToday.timeZone})
           </p>
           <h1 className="font-editorial mt-1 text-2xl font-bold tracking-tight text-[#17202E]">
-            Efemérides cubanas
+            Efemérides y Conmemoraciones
           </h1>
           <p className="mt-1 text-sm text-[#4C586A]">
-            Gestiona hechos históricos por fecha civil de Cuba (incluye 29 de febrero).
-            En Android se muestran por año ascendente (sin año al final) justo antes de
-            Destacada y Novedades. Hoy en La Habana:{' '}
+            Gestiona conmemoraciones nacionales y hechos históricos por fecha civil de Cuba
+            (incluye 29 de febrero y fechas móviles). Las conmemoraciones nacionales se
+            muestran siempre antes de cualquier efeméride histórica de ese día. Hoy en La
+            Habana:{' '}
             <strong className="font-semibold text-[#17202E]">
-              {formatSpanishDateLabel(havanaToday.month, havanaToday.day)}
+              {formatSpanishDateLabel(havanaToday.month, havanaToday.day)} de{' '}
+              {havanaToday.year}
             </strong>
             .
           </p>
@@ -541,17 +611,21 @@ export function EphemeridesView({
                 {summary?.totalCount ?? records.length}
               </strong>{' '}
               registro(s) ·{' '}
+              <strong className="font-semibold text-[#C9363F]">
+                {commemorationCount}
+              </strong>{' '}
+              conmemoraciones nacionales
+            </div>
+            <div>
               <strong className="font-semibold text-[#176A45]">
                 {summary?.publishedCount ??
                   records.filter((r) => r.status === 'publicado').length}
               </strong>{' '}
-              publicada(s)
-            </div>
-            <div>
+              publicada(s) ·{' '}
               <strong className="font-semibold text-[#17202E]">
                 {summary?.daysCoveredCount ?? 0}
               </strong>{' '}
-              día(s) cubiertos · rev. {summary?.revision ?? 0}
+              día(s) · rev. {summary?.revision ?? 0}
             </div>
           </div>
 
@@ -571,7 +645,7 @@ export function EphemeridesView({
             className="inline-flex min-h-[38px] items-center gap-1.5 bg-[#0C3168] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#09244D]"
           >
             <Plus className="h-3.5 w-3.5" />
-            Nueva efeméride
+            Nuevo registro
           </button>
         </div>
       </div>
@@ -619,7 +693,29 @@ export function EphemeridesView({
           <div className="space-y-4">
             {/* Barra de filtros */}
             <div className="border border-[#E2DDD2] bg-white p-4">
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                <div>
+                  <label
+                    htmlFor="eph-year-view"
+                    className="mb-1 block text-xs font-semibold text-[#4C586A]"
+                  >
+                    Año civil (móviles)
+                  </label>
+                  <select
+                    id="eph-year-view"
+                    value={viewYear}
+                    onChange={(e) => setViewYear(Number(e.target.value))}
+                    className="w-full border border-[#C9C2B3] bg-white px-2.5 py-2 text-sm tabular-nums text-[#17202E]"
+                  >
+                    {yearOptions.map((y) => (
+                      <option key={y} value={y}>
+                        {y}
+                        {y === havanaToday.year ? ' (actual)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
                 <div>
                   <label
                     htmlFor="eph-month"
@@ -725,6 +821,7 @@ export function EphemeridesView({
                   <button
                     type="button"
                     onClick={() => {
+                      setViewYear(havanaToday.year);
                       setSelectedMonth(havanaToday.month);
                       setSelectedDay(havanaToday.day);
                       setSearchQuery('');
@@ -784,21 +881,21 @@ export function EphemeridesView({
                       : formatSpanishDateLabel(selectedMonth, selectedDay)}
                 </h2>
                 <span className="font-mono text-xs tabular-nums text-[#667080]">
-                  {filteredRecords.length} elemento(s)
+                  {filteredEntries.length} elemento(s) · {viewYear}
                 </span>
               </div>
 
-              {filteredRecords.length === 0 ? (
+              {filteredEntries.length === 0 ? (
                 <div className="px-6 py-10 text-center">
                   <p className="text-sm font-medium text-[#17202E]">
                     {records.length === 0
-                      ? 'Todavía no hay efemérides cargadas en el catálogo.'
-                      : 'No hay efemérides para el filtro seleccionado.'}
+                      ? 'Todavía no hay efemérides ni conmemoraciones cargadas en el catálogo.'
+                      : 'No hay registros para el filtro seleccionado.'}
                   </p>
                   <p className="mx-auto mt-1 max-w-md text-xs text-[#667080]">
                     {records.length === 0
                       ? 'Puedes añadir registros individuales o cargar tu archivo TXT UTF-8 desde la pestaña "Cargar / recargar TXT UTF-8".'
-                      : 'Prueba seleccionando otro día/mes, borrando la búsqueda o añadiendo una efeméride para esta fecha.'}
+                      : 'Prueba seleccionando otro día/mes, borrando la búsqueda o añadiendo un registro para esta fecha.'}
                   </p>
                   <div className="mt-4 flex flex-wrap justify-center gap-2">
                     <button
@@ -823,61 +920,92 @@ export function EphemeridesView({
                 </div>
               ) : (
                 <ul className="divide-y divide-[#E2DDD2]">
-                  {filteredRecords.map((item) => (
-                    <li
-                      key={item._id}
-                      className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-start sm:justify-between"
-                    >
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2 text-xs">
-                          <span className="font-mono font-semibold text-[#0C3168]">
-                            {String(item.day).padStart(2, '0')}/
-                            {String(item.month).padStart(2, '0')}
-                          </span>
-                          <span className="font-mono text-[#4C586A]">
-                            {item.year !== undefined ? item.year : 'Sin año'}
-                          </span>
-                          <span
-                            className={`border px-1.5 py-0.5 text-[10px] font-semibold ${statusBadgeClass(
-                              item.status
-                            )}`}
-                          >
-                            {statusBadgeLabel(item.status)}
-                          </span>
+                  {filteredEntries.map(({ rec: item, resolved }) => {
+                    const isCommemoration = item.kind === 'national_commemoration';
+                    return (
+                      <li
+                        key={item._id}
+                        className={`flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-start sm:justify-between ${
+                          isCommemoration
+                            ? 'border-l-2 border-l-[#C9363F] bg-[#FDF9F8]'
+                            : ''
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span
+                              className={`font-mono font-semibold ${
+                                isCommemoration ? 'text-[#C9363F]' : 'text-[#0C3168]'
+                              }`}
+                            >
+                              {String(resolved.day).padStart(2, '0')}/
+                              {String(resolved.month).padStart(2, '0')}
+                            </span>
+                            {isCommemoration ? (
+                              <span className="border border-[#C9363F]/30 bg-[#FCEEEF] px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-[#8E1F27] uppercase">
+                                Conmemoración nacional
+                              </span>
+                            ) : (
+                              <span className="font-mono text-[#4C586A]">
+                                {item.year !== undefined ? item.year : 'Sin año'}
+                              </span>
+                            )}
+                            <span
+                              className={`border px-1.5 py-0.5 text-[10px] font-semibold ${statusBadgeClass(
+                                item.status
+                              )}`}
+                            >
+                              {statusBadgeLabel(item.status)}
+                            </span>
+                          </div>
+                          {item.recurrence && (
+                            <p className="text-[11px] font-medium text-[#8E1F27]">
+                              Fecha móvil · {formatRecurrenceLabelEs(item.recurrence)} (
+                              {viewYear}: {formatSpanishDateLabel(resolved.month, resolved.day)})
+                            </p>
+                          )}
+                          {shouldShowSeparateEphemerisTitle(item.title, item.text) ? (
+                            <>
+                              <h3 className="font-editorial text-base font-bold text-[#17202E]">
+                                {item.title}
+                              </h3>
+                              <p className="whitespace-pre-line text-sm leading-relaxed text-[#4C586A]">
+                                {item.text}
+                              </p>
+                            </>
+                          ) : (
+                            <p className="whitespace-pre-line text-sm leading-relaxed text-[#17202E]">
+                              {item.text}
+                            </p>
+                          )}
+                          {item.source && (
+                            <p className="text-xs text-[#667080]">
+                              Fuente: {item.source}
+                            </p>
+                          )}
                         </div>
-                        <h3 className="font-editorial text-base font-bold text-[#17202E]">
-                          {item.title}
-                        </h3>
-                        <p className="whitespace-pre-line text-sm leading-relaxed text-[#4C586A]">
-                          {item.text}
-                        </p>
-                        {item.source && (
-                          <p className="text-xs text-[#667080]">
-                            Fuente: {item.source}
-                          </p>
-                        )}
-                      </div>
 
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(item)}
-                          className="inline-flex min-h-[34px] items-center gap-1 border border-[#C9C2B3] bg-white px-2.5 py-1 text-xs font-medium text-[#17202E] hover:bg-[#F3EFE7]"
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                          Editar
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPendingDelete(item)}
-                          aria-label={`Eliminar ${item.title}`}
-                          className="inline-flex min-h-[34px] items-center gap-1 border border-[#C9363F]/30 bg-white px-2.5 py-1 text-xs font-medium text-[#8E1F27] hover:bg-[#FCEEEF]"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </li>
-                  ))}
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(item)}
+                            className="inline-flex min-h-[34px] items-center gap-1 border border-[#C9C2B3] bg-white px-2.5 py-1 text-xs font-medium text-[#17202E] hover:bg-[#F3EFE7]"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            Editar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPendingDelete(item)}
+                            aria-label={`Eliminar ${item.title}`}
+                            className="inline-flex min-h-[34px] items-center gap-1 border border-[#C9363F]/30 bg-white px-2.5 py-1 text-xs font-medium text-[#8E1F27] hover:bg-[#FCEEEF]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
@@ -888,71 +1016,109 @@ export function EphemeridesView({
             <div className="border border-[#E2DDD2] bg-white p-4">
               <div className="mb-3 flex items-center gap-2 text-xs font-semibold text-[#0C3168]">
                 <Smartphone className="h-4 w-4" />
-                <span>Vista previa en Inicio (Android)</span>
+                <span>Efemérides y Conmemoraciones · Vista móvil</span>
               </div>
               <p className="mb-3 text-[11px] leading-relaxed text-[#667080]">
-                Carrusel de efemérides publicado justo antes de Destacada y
-                Novedades para{' '}
+                Carrusel de Inicio en Android justo antes de Destacada y Novedades para{' '}
                 <strong className="text-[#17202E]">
                   {formatSpanishDateLabel(
                     previewMonth,
                     Math.min(previewDay, getMaxDaysInMonth(previewMonth))
-                  )}
+                  )}{' '}
+                  de {viewYear}
                 </strong>
-                . Solo se muestran registros publicados.
+                . Las conmemoraciones nacionales aparecen primero. Solo se muestran
+                registros publicados.
               </p>
 
               <div className="border border-[#D7D1C5] bg-[#FAF8F4] p-3">
-                {activePreviewItem ? (
-                  <div className="space-y-2 border border-[#0C3168]/20 bg-white p-3.5">
+                {activePreviewEntry ? (
+                  <div
+                    className={`space-y-2 border bg-white p-3.5 ${
+                      activePreviewEntry.rec.kind === 'national_commemoration'
+                        ? 'border-[#C9363F]/35 border-l-2 border-l-[#C9363F]'
+                        : 'border-[#0C3168]/20'
+                    }`}
+                  >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[10px] font-bold tracking-wider text-[#C9363F] uppercase">
-                        Efemérides · {activePreviewItem.day}{' '}
-                        {SPANISH_MONTH_NAMES[activePreviewItem.month - 1]?.slice(0, 3)}
+                      <span
+                        className={`text-[10px] font-bold tracking-wider uppercase ${
+                          activePreviewEntry.rec.kind === 'national_commemoration'
+                            ? 'text-[#C9363F]'
+                            : 'text-[#0C3168]'
+                        }`}
+                      >
+                        {activePreviewEntry.rec.kind === 'national_commemoration'
+                          ? 'Conmemoración nacional'
+                          : 'Efeméride'}{' '}
+                        · {activePreviewEntry.resolved.day}{' '}
+                        {SPANISH_MONTH_NAMES[activePreviewEntry.resolved.month - 1]?.slice(
+                          0,
+                          3
+                        )}
                       </span>
-                      {activePreviewItem.year !== undefined && (
-                        <span className="font-mono text-[11px] font-bold text-[#0C3168]">
-                          {activePreviewItem.year}
-                        </span>
-                      )}
+                      {activePreviewEntry.rec.kind !== 'national_commemoration' &&
+                        activePreviewEntry.rec.year !== undefined && (
+                          <span className="font-mono text-[11px] font-bold text-[#0C3168]">
+                            {activePreviewEntry.rec.year}
+                          </span>
+                        )}
                     </div>
-                    <h4 className="font-editorial text-sm font-bold leading-snug text-[#17202E]">
-                      {activePreviewItem.title}
-                    </h4>
-                    <p className="whitespace-pre-line text-xs leading-relaxed text-[#4C586A]">
-                      {activePreviewItem.text}
-                    </p>
-                    {activePreviewItem.source && (
+                    {activePreviewEntry.rec.recurrence && (
+                      <p className="text-[10px] font-medium text-[#8E1F27]">
+                        Fecha móvil ·{' '}
+                        {formatRecurrenceLabelEs(activePreviewEntry.rec.recurrence)} (
+                        {viewYear})
+                      </p>
+                    )}
+                    {shouldShowSeparateEphemerisTitle(
+                      activePreviewEntry.rec.title,
+                      activePreviewEntry.rec.text
+                    ) ? (
+                      <>
+                        <h4 className="font-editorial text-sm font-bold leading-snug text-[#17202E]">
+                          {activePreviewEntry.rec.title}
+                        </h4>
+                        <p className="whitespace-pre-line text-xs leading-relaxed text-[#4C586A]">
+                          {activePreviewEntry.rec.text}
+                        </p>
+                      </>
+                    ) : (
+                      <p className="whitespace-pre-line text-xs leading-relaxed text-[#17202E]">
+                        {activePreviewEntry.rec.text}
+                      </p>
+                    )}
+                    {activePreviewEntry.rec.source && (
                       <p className="border-t border-[#E2DDD2] pt-2 text-[10px] text-[#667080]">
-                        {activePreviewItem.source}
+                        {activePreviewEntry.rec.source}
                       </p>
                     )}
 
-                    {previewItems.length > 1 && (
+                    {previewEntries.length > 1 && (
                       <div className="flex items-center justify-between border-t border-[#E2DDD2] pt-2">
                         <button
                           type="button"
                           onClick={() =>
                             setPreviewSlideIndex((prev) =>
-                              prev === 0 ? previewItems.length - 1 : prev - 1
+                              prev === 0 ? previewEntries.length - 1 : prev - 1
                             )
                           }
-                          aria-label="Efeméride anterior"
+                          aria-label="Tarjeta anterior"
                           className="inline-flex h-7 w-7 items-center justify-center border border-[#C9C2B3] bg-white text-[#17202E] hover:bg-[#F3EFE7]"
                         >
                           <ChevronLeft className="h-4 w-4" />
                         </button>
                         <span className="font-mono text-[10px] tabular-nums text-[#667080]">
-                          {previewSlideIndex + 1} / {previewItems.length}
+                          {previewSlideIndex + 1} / {previewEntries.length}
                         </span>
                         <button
                           type="button"
                           onClick={() =>
                             setPreviewSlideIndex((prev) =>
-                              prev + 1 >= previewItems.length ? 0 : prev + 1
+                              prev + 1 >= previewEntries.length ? 0 : prev + 1
                             )
                           }
-                          aria-label="Siguiente efeméride"
+                          aria-label="Siguiente tarjeta"
                           className="inline-flex h-7 w-7 items-center justify-center border border-[#C9C2B3] bg-white text-[#17202E] hover:bg-[#F3EFE7]"
                         >
                           <ChevronRight className="h-4 w-4" />
@@ -962,8 +1128,9 @@ export function EphemeridesView({
                   </div>
                 ) : (
                   <div className="border border-dashed border-[#C9C2B3] bg-white/60 p-4 text-center text-[11px] text-[#667080]">
-                    Sin efemérides publicadas para esta fecha. En Android el carrusel se
-                    oculta automáticamente y muestra Destacada y Novedades.
+                    Sin efemérides ni conmemoraciones publicadas para esta fecha. En
+                    Android el carrusel se oculta automáticamente y muestra Destacada y
+                    Novedades.
                   </div>
                 )}
 
@@ -985,12 +1152,47 @@ export function EphemeridesView({
       {tab === 'import' && (
         <div className="space-y-6">
           {/* Guía y muestras descargables */}
-          <div className="grid gap-4 lg:grid-cols-2">
+          <div className="grid gap-4 lg:grid-cols-3">
             <div className="border border-[#E2DDD2] bg-white p-4">
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <h2 className="text-sm font-semibold text-[#17202E]">
-                    Formato 1: Bloques etiquetados
+                    Calendario anual (español)
+                  </h2>
+                  <p className="mt-1 text-xs text-[#4C586A]">
+                    Nativo para listados anuales con encabezados{' '}
+                    <code>Efemérides de Mes</code>, <code>Día N de mes:</code> y{' '}
+                    <code>Conmemoraciones Nacionales:</code> (incluye fechas móviles).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadUtf8TxtFile(
+                      'muestra-efemerides-y-conmemoraciones.txt',
+                      SAMPLE_EPHEMERIDES_CALENDAR_ES_TXT
+                    )
+                  }
+                  className="inline-flex shrink-0 items-center gap-1.5 border border-[#C9C2B3] bg-white px-2.5 py-1.5 text-xs font-medium text-[#0C3168] hover:bg-[#EDF2F8]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Muestra
+                </button>
+              </div>
+              <pre className="mt-3 overflow-x-auto border border-[#E2DDD2] bg-[#FAF8F4] p-3 font-mono text-[11px] leading-relaxed text-[#17202E]">
+{`Efemérides de Enero
+
+Día 28 de enero:
+Conmemoraciones Nacionales: Conmemoración fija de ejemplo.
+1853: Natalicio de ejemplo.`}
+              </pre>
+            </div>
+
+            <div className="border border-[#E2DDD2] bg-white p-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#17202E]">
+                    Bloques etiquetados
                   </h2>
                   <p className="mt-1 text-xs text-[#4C586A]">
                     Ideal para textos largos o con varios párrafos. Separa cada registro
@@ -1025,10 +1227,10 @@ FUENTE: Opcional
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <h2 className="text-sm font-semibold text-[#17202E]">
-                    Formato 2: Líneas delimitadas por <code>|</code>
+                    Líneas delimitadas por <code>|</code>
                   </h2>
                   <p className="mt-1 text-xs text-[#4C586A]">
-                    Compacto para listados anuales. <code>AÑO</code> y{' '}
+                    Compacto para listados tabulares. <code>AÑO</code> y{' '}
                     <code>FUENTE</code> son opcionales; usa <code>\n</code> para saltos
                     de línea.
                   </p>
@@ -1049,8 +1251,8 @@ FUENTE: Opcional
               </div>
               <pre className="mt-3 overflow-x-auto border border-[#E2DDD2] bg-[#FAF8F4] p-3 font-mono text-[11px] leading-relaxed text-[#17202E]">
 {`DD/MM|AÑO|TÍTULO|TEXTO|FUENTE
-29/02||Ejemplo bisiesto|Texto sin año histórico.|
-19/05|1895|Ejemplo ilustrativo|Línea 1\\nLínea 2.|Fuente`}
+29/02||Ejemplo bisiesto|Texto sin año.|
+19/05|1895|Ejemplo|Línea 1\\nLínea 2.|Fuente`}
               </pre>
             </div>
           </div>
@@ -1121,9 +1323,16 @@ FUENTE: Opcional
                   <option value="auto">
                     Autodetectar
                     {parseResult && parseResult.detectedFormat !== 'empty'
-                      ? ` (${parseResult.detectedFormat === 'blocks' ? 'Bloques' : 'Líneas |'})`
+                      ? ` (${
+                          parseResult.detectedFormat === 'calendar_es'
+                            ? 'Calendario anual'
+                            : parseResult.detectedFormat === 'blocks'
+                              ? 'Bloques'
+                              : 'Líneas |'
+                        })`
                       : ''}
                   </option>
+                  <option value="calendar_es">Forzar calendario anual (español)</option>
                   <option value="blocks">Forzar bloques etiquetados</option>
                   <option value="pipe">Forzar líneas con |</option>
                 </select>
@@ -1267,7 +1476,7 @@ FUENTE: Opcional
                 setImportError(null);
               }}
               rows={9}
-              placeholder="Pega aquí tu TXT UTF-8 en formato de bloques o líneas delimitadas por |..."
+              placeholder="Pega aquí tu TXT UTF-8 en formato calendario anual (Efemérides de Mes), bloques etiquetados o líneas delimitadas por |..."
               className="w-full border border-[#C9C2B3] bg-[#FAF8F4] p-3 font-mono text-xs leading-relaxed text-[#17202E]"
             />
 
@@ -1307,6 +1516,42 @@ FUENTE: Opcional
                     <div className="text-[11px] text-[#4C586A]">Errores</div>
                   </div>
                 </div>
+
+                {parseResult.items.length > 0 && (() => {
+                  const commTotal = parseResult.items.filter(
+                    (i) => i.kind === 'national_commemoration'
+                  ).length;
+                  const movableTotal = parseResult.items.filter(
+                    (i) => i.recurrence !== undefined
+                  ).length;
+                  const withYearTotal = parseResult.items.filter(
+                    (i) => i.kind !== 'national_commemoration' && i.year !== undefined
+                  ).length;
+                  const noYearTotal =
+                    parseResult.items.length - commTotal - withYearTotal;
+                  return (
+                    <p className="text-xs text-[#4C586A]">
+                      Total validado:{' '}
+                      <strong className="font-semibold text-[#17202E]">
+                        {parseResult.items.length}
+                      </strong>{' '}
+                      registro(s) —{' '}
+                      <strong className="font-semibold text-[#8E1F27]">
+                        {commTotal}
+                      </strong>{' '}
+                      conmemoraciones nacionales
+                      {movableTotal > 0 ? ` (${movableTotal} móvil/es)` : ''},{' '}
+                      <strong className="font-semibold text-[#17202E]">
+                        {withYearTotal}
+                      </strong>{' '}
+                      efemérides con año y{' '}
+                      <strong className="font-semibold text-[#17202E]">
+                        {noYearTotal}
+                      </strong>{' '}
+                      sin año.
+                    </p>
+                  );
+                })()}
 
                 {scopeValidationError && (
                   <div className="border border-[#C9363F]/30 bg-[#FCEEEF] px-3 py-2 text-xs text-[#8E1F27]">
@@ -1358,33 +1603,60 @@ FUENTE: Opcional
                           <th className="px-3 py-2 font-semibold">Acción</th>
                           <th className="px-3 py-2 font-semibold">Fecha</th>
                           <th className="px-3 py-2 font-semibold">Año</th>
-                          <th className="px-3 py-2 font-semibold">Título</th>
+                          <th className="px-3 py-2 font-semibold">Descripción / Título</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#E2DDD2]">
-                        {previewSummary.rows.slice(0, 120).map((row) => (
-                          <tr key={row.entry.stableKey}>
-                            <td className="px-3 py-2 whitespace-nowrap font-semibold">
-                              {row.action === 'create' ? (
-                                <span className="text-[#176A45]">Crear</span>
-                              ) : row.action === 'update' ? (
-                                <span className="text-[#0C3168]">Actualizar</span>
-                              ) : (
-                                <span className="text-[#667080]">Omitir</span>
-                              )}
-                            </td>
-                            <td className="px-3 py-2 font-mono whitespace-nowrap">
-                              {String(row.entry.day).padStart(2, '0')}/
-                              {String(row.entry.month).padStart(2, '0')}
-                            </td>
-                            <td className="px-3 py-2 font-mono whitespace-nowrap">
-                              {row.entry.year ?? '—'}
-                            </td>
-                            <td className="px-3 py-2 text-[#17202E]">
-                              {row.entry.title}
-                            </td>
-                          </tr>
-                        ))}
+                        {previewSummary.rows.slice(0, 120).map((row) => {
+                          const isComm = row.entry.kind === 'national_commemoration';
+                          return (
+                            <tr
+                              key={row.entry.stableKey}
+                              className={isComm ? 'bg-[#FDF9F8]' : undefined}
+                            >
+                              <td className="px-3 py-2 whitespace-nowrap font-semibold">
+                                {row.action === 'create' ? (
+                                  <span className="text-[#176A45]">Crear</span>
+                                ) : row.action === 'update' ? (
+                                  <span className="text-[#0C3168]">Actualizar</span>
+                                ) : (
+                                  <span className="text-[#667080]">Omitir</span>
+                                )}
+                              </td>
+                              <td className="px-3 py-2 font-mono whitespace-nowrap">
+                                {String(row.entry.day).padStart(2, '0')}/
+                                {String(row.entry.month).padStart(2, '0')}
+                              </td>
+                              <td className="px-3 py-2 font-mono whitespace-nowrap">
+                                {isComm ? (
+                                  <span className="text-[#8E1F27]">
+                                    {row.entry.recurrence ? 'Móvil' : 'Nac.'}
+                                  </span>
+                                ) : (
+                                  row.entry.year ?? '—'
+                                )}
+                              </td>
+                              <td className="px-3 py-2 text-[#17202E]">
+                                {isComm && (
+                                  <span className="mr-1.5 border border-[#C9363F]/30 bg-[#FCEEEF] px-1 py-0.5 text-[10px] font-bold text-[#8E1F27] uppercase">
+                                    Conmemoración
+                                  </span>
+                                )}
+                                {shouldShowSeparateEphemerisTitle(
+                                  row.entry.title,
+                                  row.entry.text
+                                )
+                                  ? row.entry.title
+                                  : row.entry.text}
+                                {row.entry.recurrence && (
+                                  <span className="ml-1.5 text-[11px] text-[#8E1F27]">
+                                    ({formatRecurrenceLabelEs(row.entry.recurrence)})
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                     {previewSummary.rows.length > 120 && (
@@ -1460,7 +1732,7 @@ FUENTE: Opcional
           className="fixed inset-0 z-50 flex items-center justify-center bg-[#17202E]/45 p-4"
           role="dialog"
           aria-modal="true"
-          aria-label={editorForm.id ? 'Editar efeméride' : 'Nueva efeméride'}
+          aria-label={editorForm.id ? 'Editar registro' : 'Nuevo registro'}
         >
           <form
             onSubmit={(e) => void handleSaveEditor(e)}
@@ -1468,7 +1740,7 @@ FUENTE: Opcional
           >
             <div className="flex items-center justify-between border-b border-[#E2DDD2] pb-3">
               <h2 className="font-editorial text-lg font-bold text-[#17202E]">
-                {editorForm.id ? 'Editar efeméride' : 'Nueva efeméride'}
+                {editorForm.id ? 'Editar registro' : 'Nuevo registro'}
               </h2>
               <button
                 type="button"
@@ -1480,6 +1752,42 @@ FUENTE: Opcional
               </button>
             </div>
 
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-[#4C586A]">
+                Tipo
+              </label>
+              <select
+                value={editorForm.kind}
+                onChange={(e) => {
+                  const nextKind = e.target.value as EphemerisKind;
+                  setEditorForm((prev) => ({
+                    ...prev,
+                    kind: nextKind,
+                    yearText:
+                      nextKind === 'national_commemoration' ? '' : prev.yearText,
+                    recurrence:
+                      nextKind === 'national_commemoration'
+                        ? prev.recurrence
+                        : undefined,
+                  }));
+                }}
+                className="w-full border border-[#C9C2B3] bg-white px-2.5 py-2 text-sm text-[#17202E]"
+              >
+                <option value="ephemeris">Efeméride histórica</option>
+                <option value="national_commemoration">
+                  Conmemoración nacional (se muestra primero)
+                </option>
+              </select>
+            </div>
+
+            {editorForm.recurrence && (
+              <div className="border border-[#C9363F]/25 bg-[#FCEEEF] px-3 py-2 text-xs text-[#8E1F27]">
+                Fecha móvil conservada:{' '}
+                <strong>{formatRecurrenceLabelEs(editorForm.recurrence)}</strong>. Se
+                recalcula automáticamente para cada año civil en Cuba.
+              </div>
+            )}
+
             <div className="grid grid-cols-3 gap-3">
               <div>
                 <label className="mb-1 block text-xs font-semibold text-[#4C586A]">
@@ -1487,6 +1795,7 @@ FUENTE: Opcional
                 </label>
                 <select
                   value={editorForm.month}
+                  disabled={Boolean(editorForm.recurrence)}
                   onChange={(e) => {
                     const nextMonth = Number(e.target.value);
                     const maxD = getMaxDaysInMonth(nextMonth);
@@ -1496,7 +1805,7 @@ FUENTE: Opcional
                       day: Math.min(prev.day, maxD),
                     }));
                   }}
-                  className="w-full border border-[#C9C2B3] bg-white px-2.5 py-2 text-sm text-[#17202E]"
+                  className="w-full border border-[#C9C2B3] bg-white px-2.5 py-2 text-sm text-[#17202E] disabled:bg-[#F3EFE7] disabled:text-[#667080]"
                 >
                   {SPANISH_MONTH_NAMES.map((m, i) => (
                     <option key={m} value={i + 1}>
@@ -1511,13 +1820,14 @@ FUENTE: Opcional
                 </label>
                 <select
                   value={editorForm.day}
+                  disabled={Boolean(editorForm.recurrence)}
                   onChange={(e) =>
                     setEditorForm((prev) => ({
                       ...prev,
                       day: Number(e.target.value),
                     }))
                   }
-                  className="w-full border border-[#C9C2B3] bg-white px-2.5 py-2 text-sm text-[#17202E]"
+                  className="w-full border border-[#C9C2B3] bg-white px-2.5 py-2 text-sm text-[#17202E] disabled:bg-[#F3EFE7] disabled:text-[#667080]"
                 >
                   {Array.from(
                     { length: getMaxDaysInMonth(editorForm.month) },
@@ -1537,6 +1847,7 @@ FUENTE: Opcional
                   type="number"
                   min={1}
                   max={2100}
+                  disabled={editorForm.kind === 'national_commemoration'}
                   value={editorForm.yearText}
                   onChange={(e) =>
                     setEditorForm((prev) => ({
@@ -1544,8 +1855,10 @@ FUENTE: Opcional
                       yearText: e.target.value,
                     }))
                   }
-                  placeholder="1895"
-                  className="w-full border border-[#C9C2B3] bg-white px-2.5 py-2 text-sm text-[#17202E]"
+                  placeholder={
+                    editorForm.kind === 'national_commemoration' ? 'No aplica' : '1895'
+                  }
+                  className="w-full border border-[#C9C2B3] bg-white px-2.5 py-2 text-sm text-[#17202E] disabled:bg-[#F3EFE7] disabled:text-[#667080]"
                 />
               </div>
             </div>
@@ -1643,17 +1956,21 @@ FUENTE: Opcional
                 disabled={editorBusy}
                 className="bg-[#0C3168] px-4 py-2 text-xs font-semibold text-white hover:bg-[#09244D] disabled:opacity-50"
               >
-                {editorBusy ? 'Guardando...' : 'Guardar efeméride'}
+                {editorBusy ? 'Guardando...' : 'Guardar registro'}
               </button>
             </div>
           </form>
         </div>
       )}
 
-      {/* Modal de confirmación para eliminar efeméride individual */}
+      {/* Modal de confirmación para eliminar registro individual */}
       <ConfirmModal
         open={pendingDelete !== null}
-        title="Eliminar efeméride"
+        title={
+          pendingDelete?.kind === 'national_commemoration'
+            ? 'Eliminar conmemoración nacional'
+            : 'Eliminar efeméride'
+        }
         description={
           pendingDelete
             ? `¿Deseas eliminar "${pendingDelete.title}" (${formatSpanishDateLabel(
@@ -1663,7 +1980,7 @@ FUENTE: Opcional
             : ''
         }
         warningNote="El cambio se sincroniza de inmediato y aumenta la revisión global para la caché offline de Android."
-        confirmLabel="Eliminar efeméride"
+        confirmLabel="Eliminar registro"
         tone="danger"
         busy={deleteBusy}
         onCancel={() => setPendingDelete(null)}

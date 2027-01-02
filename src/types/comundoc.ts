@@ -589,6 +589,24 @@ export interface QueueItem {
 }
 
 export type EphemerisStatus = 'borrador' | 'publicado' | 'archivado';
+export type EphemerisKind = 'ephemeris' | 'national_commemoration';
+export type EphemerisWeekday =
+  | 'sunday'
+  | 'monday'
+  | 'tuesday'
+  | 'wednesday'
+  | 'thursday'
+  | 'friday'
+  | 'saturday';
+
+export interface EphemerisRecurrenceRule {
+  type: 'nth_weekday';
+  month: number;
+  ordinal: number;
+  weekday: EphemerisWeekday;
+  referenceYear?: number;
+}
+
 export type EphemerisImportMode = 'upsert' | 'replace_month' | 'replace_year';
 
 export interface EphemerisRecord {
@@ -597,6 +615,8 @@ export interface EphemerisRecord {
   day: number;
   monthDay: string;
   year?: number;
+  kind?: EphemerisKind;
+  recurrence?: EphemerisRecurrenceRule;
   title: string;
   text: string;
   source?: string;
@@ -615,6 +635,8 @@ export interface EphemerisSummary {
   publishedCount: number;
   draftCount: number;
   archivedCount: number;
+  commemorationCount?: number;
+  historicalCount?: number;
   countsByMonth: number[];
   daysCoveredCount: number;
   todayHavana: {
@@ -640,6 +662,8 @@ export interface CreateEphemerisArgs {
   month: number;
   day: number;
   year?: number;
+  kind?: EphemerisKind;
+  recurrence?: EphemerisRecurrenceRule;
   title: string;
   text: string;
   source?: string;
@@ -652,6 +676,8 @@ export interface UpdateEphemerisArgs {
   month: number;
   day: number;
   year?: number;
+  kind?: EphemerisKind;
+  recurrence?: EphemerisRecurrenceRule;
   title: string;
   text: string;
   source?: string;
@@ -662,6 +688,8 @@ export interface EphemerisImportItemInput {
   month: number;
   day: number;
   year?: number;
+  kind?: EphemerisKind;
+  recurrence?: EphemerisRecurrenceRule;
   title: string;
   text: string;
   source?: string;

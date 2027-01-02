@@ -11,17 +11,22 @@ import {
   type CatalogDocument,
   type CategoryItem,
   type ConcreteCredentialType,
+  type CreateEphemerisArgs,
   type CredentialType,
   type DeviceLimitValue,
   type DocumentSectionInput,
   type DocumentStatus,
   type DocumentVersion,
   type EditableDocumentMetadata,
+  type EphemerisRecord,
+  type EphemerisSummary,
   type HomeHighlightTargetType,
+  type ImportEphemeridesBatchArgs,
   type KnownCategorySlug,
   type ManifestEntry,
   type QueueItem,
   type StoredSection,
+  type UpdateEphemerisArgs,
 } from './types/comundoc.ts';
 import {
   createConvexComunDocClient,
@@ -74,6 +79,7 @@ import {
 } from './components/UploadWorkspace.tsx';
 import { CatalogView } from './components/CatalogView.tsx';
 import { HomeHighlightsView } from './components/HomeHighlightsView.tsx';
+import { EphemeridesView } from './components/EphemeridesView.tsx';
 import { ConfirmModal } from './components/ConfirmModal.tsx';
 import {
   MissingCategoriesModal,
@@ -215,6 +221,12 @@ export default function App() {
   const [highlightsLoading, setHighlightsLoading] = useState(false);
   const [highlightsError, setHighlightsError] = useState<string | undefined>();
 
+  // Efemérides cubanas
+  const [ephemeridesRecords, setEphemeridesRecords] = useState<EphemerisRecord[]>([]);
+  const [ephemeridesSummary, setEphemeridesSummary] = useState<EphemerisSummary | null>(null);
+  const [ephemeridesLoading, setEphemeridesLoading] = useState(false);
+  const [ephemeridesError, setEphemeridesError] = useState<string | undefined>();
+
   // Cola de carga local y estado persistente del flujo guiado
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [uploadActiveItemId, setUploadActiveItemId] = useState<string | null>(
@@ -296,6 +308,10 @@ export default function App() {
     setHomeCandidates({ documents: [], news: [] });
     setHighlightsLoading(false);
     setHighlightsError(undefined);
+    setEphemeridesRecords([]);
+    setEphemeridesSummary(null);
+    setEphemeridesLoading(false);
+    setEphemeridesError(undefined);
     setQueue([]);
     setUploadActiveItemId(null);
     setUploadActiveStep('upload');
@@ -520,6 +536,28 @@ export default function App() {
         );
       } finally {
         setHighlightsLoading(false);
+      }
+    },
+    [client]
+  );
+
+  const loadEphemeridesData = useCallback(
+    async (sessionToken: string) => {
+      setEphemeridesLoading(true);
+      setEphemeridesError(undefined);
+      try {
+        const [summary, listRes] = await Promise.all([
+          client.getEphemeridesSummary({ sessionToken }),
+          client.listEphemerides({ sessionToken, limit: 1500 }),
+        ]);
+        setEphemeridesSummary(summary);
+        setEphemeridesRecords(listRes.items);
+      } catch (err) {
+        setEphemeridesError(
+          `No se pudieron cargar las efemérides: ${extractConvexErrorMessage(err)}`
+        );
+      } finally {
+        setEphemeridesLoading(false);
       }
     },
     [client]
@@ -1708,6 +1746,95 @@ export default function App() {
     }
   };
 
+  const handleCreateEphemeris = async (
+    args: Omit<CreateEphemerisArgs, 'sessionToken'>
+  ) => {
+    const token = sessionRef.current?.sessionToken;
+    if (!token) return;
+    try {
+      await deviceAuth.authorizedCreateEphemeris({
+        ...args,
+        sessionToken: token,
+      });
+      await loadEphemeridesData(token);
+      setBannerMessage({ tone: 'ok', text: 'Efeméride guardada correctamente.' });
+    } catch (err) {
+      throw new Error(extractConvexErrorMessage(err));
+    }
+  };
+
+  const handleUpdateEphemeris = async (
+    args: Omit<UpdateEphemerisArgs, 'sessionToken'>
+  ) => {
+    const token = sessionRef.current?.sessionToken;
+    if (!token) return;
+    try {
+      await deviceAuth.authorizedUpdateEphemeris({
+        ...args,
+        sessionToken: token,
+      });
+      await loadEphemeridesData(token);
+      setBannerMessage({ tone: 'ok', text: 'Efeméride actualizada correctamente.' });
+    } catch (err) {
+      throw new Error(extractConvexErrorMessage(err));
+    }
+  };
+
+  const handleDeleteEphemeris = async (ephemerisId: string) => {
+    const token = sessionRef.current?.sessionToken;
+    if (!token) return;
+    try {
+      await deviceAuth.authorizedDeleteEphemeris({
+        sessionToken: token,
+        ephemerisId,
+      });
+      await loadEphemeridesData(token);
+      setBannerMessage({ tone: 'ok', text: 'Efeméride eliminada.' });
+    } catch (err) {
+      const msg = extractConvexErrorMessage(err);
+      setBannerMessage({ tone: 'error', text: msg });
+      throw new Error(msg);
+    }
+  };
+
+  const handlePreviewEphemerisScopeCount = useCallback(
+    async (params: {
+      scope: 'month' | 'year';
+      targetMonth?: number;
+      targetYear?: number;
+    }) => {
+      const token = sessionRef.current?.sessionToken;
+      if (!token) return 0;
+      const res = await client.previewEphemerisScopeCount({
+        sessionToken: token,
+        scope: params.scope,
+        targetMonth: params.targetMonth,
+        targetYear: params.targetYear,
+      });
+      return res.existingCount;
+    },
+    [client]
+  );
+
+  const handleImportEphemeridesBatch = async (
+    args: Omit<ImportEphemeridesBatchArgs, 'sessionToken'>
+  ) => {
+    const token = sessionRef.current?.sessionToken;
+    if (!token) {
+      throw new Error('Sesión administrativa no disponible.');
+    }
+    try {
+      const res = await deviceAuth.authorizedImportEphemeridesBatch({
+        ...args,
+        sessionToken: token,
+      });
+      await loadEphemeridesData(token);
+      return res;
+    } catch (err) {
+      throw new Error(extractConvexErrorMessage(err));
+    }
+  };
+
   const handleConfirmModal = async () => {
     if (!pendingConfirm || !session) return;
     setConfirmBusy(true);
@@ -1911,6 +2038,8 @@ export default function App() {
       void loadAuthorPortraits(session.sessionToken);
     } else if (section === 'highlights') {
       void loadHomeHighlightsData(session.sessionToken);
+    } else if (section === 'ephemerides') {
+      void loadEphemeridesData(session.sessionToken);
     } else if (section === 'security') {
       void loadAuthorizedDevices(session.sessionToken);
     }
@@ -1959,6 +2088,7 @@ export default function App() {
         username={session.username}
         queueCount={queue.length}
         visibleHighlightsCount={visibleHighlightsCount}
+        ephemeridesCount={ephemeridesSummary?.publishedCount}
         activeDevicesCount={authorizedDevices?.activeDeviceCount}
         maxDevicesLimit={authorizedDevices?.maxActiveDevices}
         totalDocumentsCount={documents.length}
@@ -2146,6 +2276,21 @@ export default function App() {
             onReorderHighlights={handleReorderHomeHighlights}
             onToggleFeatured={handleToggleFeaturedHighlight}
             onRemoveHighlight={handleRemoveHomeHighlight}
+          />
+        )}
+
+        {activeSection === 'ephemerides' && (
+          <EphemeridesView
+            records={ephemeridesRecords}
+            summary={ephemeridesSummary}
+            loading={ephemeridesLoading}
+            error={ephemeridesError}
+            onRefresh={() => void loadEphemeridesData(session.sessionToken)}
+            onCreate={handleCreateEphemeris}
+            onUpdate={handleUpdateEphemeris}
+            onDelete={handleDeleteEphemeris}
+            onPreviewScopeCount={handlePreviewEphemerisScopeCount}
+            onImportBatch={handleImportEphemeridesBatch}
           />
         )}
 

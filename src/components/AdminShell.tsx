@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import {
   BookOpen,
+  CalendarDays,
   FileUp,
   Home,
   Library,
@@ -26,6 +27,7 @@ export type AppSection =
   | 'catalog'
   | 'upload'
   | 'highlights'
+  | 'ephemerides'
   | 'security';
 
 export interface LibraryDestinationNavItem {
@@ -41,6 +43,7 @@ interface AdminShellProps {
   username: string;
   queueCount: number;
   visibleHighlightsCount: number;
+  ephemeridesCount?: number;
   activeDevicesCount?: number;
   maxDevicesLimit?: number;
   totalDocumentsCount: number;
@@ -75,6 +78,7 @@ export function AdminShell({
   username,
   queueCount,
   visibleHighlightsCount,
+  ephemeridesCount,
   activeDevicesCount,
   maxDevicesLimit,
   totalDocumentsCount,
@@ -115,6 +119,8 @@ export function AdminShell({
         return { primary: 'Importar TXT', secondary: 'Flujo editorial guiado' };
       case 'highlights':
         return { primary: 'Novedades', secondary: 'Inicio de ComunDoc Android' };
+      case 'ephemerides':
+        return { primary: 'Efemérides', secondary: 'Carrusel diario · America/Havana' };
       case 'security':
         return { primary: 'Seguridad', secondary: 'Acceso y dispositivos' };
     }
@@ -296,6 +302,27 @@ export function AdminShell({
             <span className="font-mono text-xs tabular-nums text-[#667080]">
               {visibleHighlightsCount}
             </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleNavSection('ephemerides')}
+            aria-current={activeSection === 'ephemerides' ? 'page' : undefined}
+            className={`flex min-h-[40px] w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-sm transition-colors ${
+              activeSection === 'ephemerides'
+                ? 'bg-[#EDF2F8] font-semibold text-[#0C3168]'
+                : 'font-medium text-[#17202E] hover:bg-[#F3EFE7]'
+            }`}
+          >
+            <span className="flex min-w-0 items-center gap-2.5">
+              <CalendarDays className="h-4 w-4 shrink-0" />
+              <span className="truncate">Efemérides</span>
+            </span>
+            {typeof ephemeridesCount === 'number' && (
+              <span className="font-mono text-xs tabular-nums text-[#667080]">
+                {ephemeridesCount}
+              </span>
+            )}
           </button>
         </div>
 

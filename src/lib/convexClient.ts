@@ -11,6 +11,7 @@ import {
   type AvailableHomeHighlightCandidates,
   type CatalogDocument,
   type CategoryItem,
+  type CreateEphemerisArgs,
   type CredentialType,
   type DeviceChallengeResult,
   type DeviceLimitValue,
@@ -21,15 +22,21 @@ import {
   type DocumentVersion,
   type DuplicateCheckResult,
   type DuplicateMatch,
+  type EphemerisListResult,
+  type EphemerisStatus,
+  type EphemerisSummary,
   type HomeHighlightTargetType,
   type ImportDocumentArgs,
   type ImportDocumentResult,
+  type ImportEphemeridesBatchArgs,
+  type ImportEphemeridesBatchResult,
   type OperationChallengeResult,
   type OperationGrantResult,
   type SessionStatusResult,
   type StoredSection,
   type UpdateCredentialArgs,
   type UpdateDocumentArgs,
+  type UpdateEphemerisArgs,
   type UpsertAuthorPortraitArgs,
   type UpsertCategoryArgs,
   type UpsertSectionArgs,
@@ -228,6 +235,44 @@ export interface ComunDocBackendClient {
       operationGrant: string;
     }
   ): Promise<TResult>;
+
+  // Efemérides cubanas (adminEphemerides)
+  getEphemeridesSummary(args: {
+    sessionToken: string;
+  }): Promise<EphemerisSummary>;
+  listEphemerides(args: {
+    sessionToken: string;
+    month?: number;
+    day?: number;
+    statusFilter?: EphemerisStatus;
+    search?: string;
+    limit?: number;
+  }): Promise<EphemerisListResult>;
+  previewEphemerisScopeCount(args: {
+    sessionToken: string;
+    scope: 'month' | 'year';
+    targetMonth?: number;
+    targetYear?: number;
+  }): Promise<{
+    scope: 'month' | 'year';
+    targetMonth?: number;
+    targetYear?: number;
+    existingCount: number;
+  }>;
+  createEphemeris(
+    args: CreateEphemerisArgs & { operationGrant: string }
+  ): Promise<{ id: string; revision: number }>;
+  updateEphemeris(
+    args: UpdateEphemerisArgs & { operationGrant: string }
+  ): Promise<{ id: string; revision: number }>;
+  deleteEphemeris(args: {
+    sessionToken: string;
+    operationGrant: string;
+    ephemerisId: string;
+  }): Promise<{ removed: boolean; revision: number }>;
+  importEphemeridesBatch(
+    args: ImportEphemeridesBatchArgs & { operationGrant: string }
+  ): Promise<ImportEphemeridesBatchResult>;
 }
 
 const publicCategoriesListRef = makeFunctionReference<
@@ -1055,6 +1100,135 @@ export function createConvexComunDocClient(
         versionId: args.versionId,
       });
       return Array.isArray(result) ? result : [];
+    },
+
+    async getEphemeridesSummary(args) {
+      const ref = makeFunctionReference<
+        'query',
+        { sessionToken: string },
+        EphemerisSummary
+      >('adminEphemerides:getSummary');
+      return client.query(ref, { sessionToken: args.sessionToken });
+    },
+
+    async listEphemerides(args) {
+      const ref = makeFunctionReference<
+        'query',
+        {
+          sessionToken: string;
+          month?: number;
+          day?: number;
+          statusFilter?: EphemerisStatus;
+          search?: string;
+          limit?: number;
+        },
+        EphemerisListResult
+      >('adminEphemerides:list');
+      const queryArgs: {
+        sessionToken: string;
+        month?: number;
+        day?: number;
+        statusFilter?: EphemerisStatus;
+        search?: string;
+        limit?: number;
+      } = { sessionToken: args.sessionToken };
+      if (args.month !== undefined) queryArgs.month = args.month;
+      if (args.day !== undefined) queryArgs.day = args.day;
+      if (args.statusFilter) queryArgs.statusFilter = args.statusFilter;
+      if (args.search && args.search.trim().length > 0) {
+        queryArgs.search = args.search.trim();
+      }
+      if (args.limit !== undefined) queryArgs.limit = args.limit;
+      const result = await client.query(ref, queryArgs);
+      return {
+        items: Array.isArray(result?.items) ? result.items : [],
+        totalMatched:
+          typeof result?.totalMatched === 'number' ? result.totalMatched : 0,
+        dayCountsInMonth: result?.dayCountsInMonth ?? {},
+      };
+    },
+
+    async previewEphemerisScopeCount(args) {
+      const ref = makeFunctionReference<
+        'query',
+        {
+          sessionToken: string;
+          scope: 'month' | 'year';
+          targetMonth?: number;
+          targetYear?: number;
+        },
+        {
+          scope: 'month' | 'year';
+          targetMonth?: number;
+          targetYear?: number;
+          existingCount: number;
+        }
+      >('adminEphemerides:previewScopeCount');
+      const queryArgs: {
+        sessionToken: string;
+        scope: 'month' | 'year';
+        targetMonth?: number;
+        targetYear?: number;
+      } = {
+        sessionToken: args.sessionToken,
+        scope: args.scope,
+      };
+      if (args.targetMonth !== undefined) {
+        queryArgs.targetMonth = args.targetMonth;
+      }
+      if (args.targetYear !== undefined) {
+        queryArgs.targetYear = args.targetYear;
+      }
+      return client.query(ref, queryArgs);
+    },
+
+    async createEphemeris(args) {
+      const ref = makeFunctionReference<
+        'mutation',
+        Record<string, unknown>,
+        { id: string; revision: number }
+      >('adminEphemerides:createEphemeris');
+      return client.mutation(
+        ref,
+        args as CreateEphemerisArgs & Record<string, unknown> & { operationGrant: string }
+      );
+    },
+
+    async updateEphemeris(args) {
+      const ref = makeFunctionReference<
+        'mutation',
+        Record<string, unknown>,
+        { id: string; revision: number }
+      >('adminEphemerides:updateEphemeris');
+      return client.mutation(
+        ref,
+        args as UpdateEphemerisArgs & Record<string, unknown> & { operationGrant: string }
+      );
+    },
+
+    async deleteEphemeris(args) {
+      const ref = makeFunctionReference<
+        'mutation',
+        { sessionToken: string; operationGrant: string; ephemerisId: string },
+        { removed: boolean; revision: number }
+      >('adminEphemerides:deleteEphemeris');
+      return client.mutation(ref, {
+        sessionToken: args.sessionToken,
+        operationGrant: args.operationGrant,
+        ephemerisId: args.ephemerisId,
+      });
+    },
+
+    async importEphemeridesBatch(args) {
+      const ref = makeFunctionReference<
+        'mutation',
+        Record<string, unknown>,
+        ImportEphemeridesBatchResult
+      >('adminEphemerides:importEphemeridesBatch');
+      return client.mutation(
+        ref,
+        args as ImportEphemeridesBatchArgs & Record<string, unknown> & { operationGrant: string }
+      );
     },
   };
 }

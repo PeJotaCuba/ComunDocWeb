@@ -273,6 +273,43 @@ export default defineSchema({
     .index("by_speaker_id", ["speakerId"])
     .index("by_updated_at", ["updatedAt"]),
 
+  // Efemérides cubanas diarias (carrusel de Inicio / Novedades en Android).
+  // Fecha civil independiente de zona horaria UTC (selección en America/Havana).
+  ephemerides: defineTable({
+    month: v.number(),
+    day: v.number(),
+    monthDay: v.string(),
+    year: v.optional(v.number()),
+    title: v.string(),
+    text: v.string(),
+    source: v.optional(v.string()),
+    stableKey: v.string(),
+    contentHash: v.string(),
+    sortKeyYear: v.number(),
+    status: contentStatusValidator,
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_month_day", ["monthDay"])
+    .index("by_month_day_status", ["monthDay", "status"])
+    .index("by_month_status", ["month", "status"])
+    .index("by_status", ["status"])
+    .index("by_stable_key", ["stableKey"])
+    .searchIndex("search_title", {
+      searchField: "title",
+      filterFields: ["month", "status"],
+    }),
+
+  // Metadato global de revisión para invalidación de caché offline en Android.
+  ephemerisMeta: defineTable({
+    key: v.literal("global"),
+    revision: v.number(),
+    totalCount: v.number(),
+    publishedCount: v.number(),
+    updatedAt: v.number(),
+  }).index("by_key", ["key"]),
+
   // Tablas exclusivamente administrativas (nunca expuestas en endpoints públicos)
   adminUsers: defineTable({
     username: v.string(),

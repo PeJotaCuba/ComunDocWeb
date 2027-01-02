@@ -3,13 +3,17 @@ import type {
   AdminSession,
   AuthorSpeakerId,
   ConcreteCredentialType,
+  CreateEphemerisArgs,
   CredentialType,
   DeviceLimitValue,
   DocumentStatus,
   HomeHighlightTargetType,
   ImportDocumentArgs,
   ImportDocumentResult,
+  ImportEphemeridesBatchArgs,
+  ImportEphemeridesBatchResult,
   UpdateDocumentArgs,
+  UpdateEphemerisArgs,
   UpsertAuthorPortraitArgs,
   UpsertCategoryArgs,
   UpsertSectionArgs,
@@ -218,6 +222,19 @@ export interface DeviceAuthService {
     targetDeviceId: string;
     label: string;
   }>;
+  authorizedCreateEphemeris(
+    params: CreateEphemerisArgs
+  ): Promise<{ id: string; revision: number }>;
+  authorizedUpdateEphemeris(
+    params: UpdateEphemerisArgs
+  ): Promise<{ id: string; revision: number }>;
+  authorizedDeleteEphemeris(params: {
+    sessionToken: string;
+    ephemerisId: string;
+  }): Promise<{ removed: boolean; revision: number }>;
+  authorizedImportEphemeridesBatch(
+    params: ImportEphemeridesBatchArgs
+  ): Promise<ImportEphemeridesBatchResult>;
 }
 
 export function createDeviceAuthService(params: {
@@ -853,6 +870,95 @@ export function createDeviceAuthService(params: {
         operationGrant,
         targetDeviceId: cleanTarget,
         label: cleanLabel,
+      });
+    },
+
+    async authorizedCreateEphemeris(params) {
+      const cleanArgs = stripUndefinedAndAuthKeys(
+        params as unknown as Record<string, unknown>
+      );
+      const operationGrant = await requestOperationGrant({
+        sessionToken: params.sessionToken,
+        operation: 'adminEphemerides:createEphemeris',
+        args: cleanArgs,
+      });
+      return backend.createEphemeris({
+        ...(cleanArgs as unknown as Omit<CreateEphemerisArgs, 'sessionToken'>),
+        sessionToken: params.sessionToken,
+        operationGrant,
+      });
+    },
+
+    async authorizedUpdateEphemeris(params) {
+      const cleanArgs = stripUndefinedAndAuthKeys(
+        params as unknown as Record<string, unknown>
+      );
+      const operationGrant = await requestOperationGrant({
+        sessionToken: params.sessionToken,
+        operation: 'adminEphemerides:updateEphemeris',
+        args: cleanArgs,
+      });
+      return backend.updateEphemeris({
+        ...(cleanArgs as unknown as Omit<UpdateEphemerisArgs, 'sessionToken'>),
+        sessionToken: params.sessionToken,
+        operationGrant,
+      });
+    },
+
+    async authorizedDeleteEphemeris({ sessionToken, ephemerisId }) {
+      const cleanArgs = { ephemerisId };
+      const operationGrant = await requestOperationGrant({
+        sessionToken,
+        operation: 'adminEphemerides:deleteEphemeris',
+        args: cleanArgs,
+      });
+      return backend.deleteEphemeris({
+        sessionToken,
+        operationGrant,
+        ephemerisId,
+      });
+    },
+
+    async authorizedImportEphemeridesBatch(params) {
+      const cleanItems = params.items.map((item) => {
+        const cleaned: Record<string, unknown> = {
+          month: item.month,
+          day: item.day,
+          title: item.title,
+          text: item.text,
+        };
+        if (item.year !== undefined) cleaned.year = item.year;
+        if (item.source !== undefined && item.source.trim().length > 0) {
+          cleaned.source = item.source;
+        }
+        if (item.status !== undefined) cleaned.status = item.status;
+        return cleaned;
+      });
+      const cleanArgs: Record<string, unknown> = {
+        mode: params.mode,
+        items: cleanItems,
+      };
+      if (params.targetMonth !== undefined) {
+        cleanArgs.targetMonth = params.targetMonth;
+      }
+      if (params.targetYear !== undefined) {
+        cleanArgs.targetYear = params.targetYear;
+      }
+      if (params.expectedDeleteCount !== undefined) {
+        cleanArgs.expectedDeleteCount = params.expectedDeleteCount;
+      }
+      const operationGrant = await requestOperationGrant({
+        sessionToken: params.sessionToken,
+        operation: 'adminEphemerides:importEphemeridesBatch',
+        args: cleanArgs,
+      });
+      return backend.importEphemeridesBatch({
+        ...(cleanArgs as unknown as Omit<
+          ImportEphemeridesBatchArgs,
+          'sessionToken'
+        >),
+        sessionToken: params.sessionToken,
+        operationGrant,
       });
     },
   };

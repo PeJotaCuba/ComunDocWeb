@@ -710,6 +710,8 @@ async function runFullDeviceAuthAndEditorialMockTests() {
       },
     ],
   ]);
+  const ephemeridesStore = new Map<string, any>();
+  let ephemerisMetaRev = 0;
   const highlightsStore: Array<{
     _id: string;
     targetType: 'document' | 'news';
@@ -1568,6 +1570,187 @@ async function runFullDeviceAuthAndEditorialMockTests() {
       await verifyAndConsumeGrant(sessionToken, operation, operationGrant, rest);
       return { ok: true } as TResult;
     },
+
+    async getEphemeridesSummary({ sessionToken }) {
+      assert.ok(activeSessions.has(sessionToken));
+      const all = Array.from(ephemeridesStore.values());
+      const countsByMonth = Array.from({ length: 12 }, () => 0);
+      const days = new Set<string>();
+      for (const r of all) {
+        countsByMonth[r.month - 1] += 1;
+        days.add(r.monthDay);
+      }
+      return {
+        revision: ephemerisMetaRev,
+        totalCount: all.length,
+        publishedCount: all.filter((r) => r.status === 'publicado').length,
+        draftCount: all.filter((r) => r.status === 'borrador').length,
+        archivedCount: all.filter((r) => r.status === 'archivado').length,
+        countsByMonth,
+        daysCoveredCount: days.size,
+        todayHavana: {
+          year: 2027,
+          month: 1,
+          day: 1,
+          monthDay: '01-01',
+          isoDate: '2027-01-01',
+          timeZone: 'America/Havana',
+        },
+        timeZone: 'America/Havana',
+        updatedAt: Date.now(),
+      };
+    },
+    async listEphemerides({ sessionToken }) {
+      assert.ok(activeSessions.has(sessionToken));
+      const items = Array.from(ephemeridesStore.values());
+      return { items, totalMatched: items.length, dayCountsInMonth: {} };
+    },
+    async previewEphemerisScopeCount({ sessionToken, scope, targetMonth, targetYear }) {
+      assert.ok(activeSessions.has(sessionToken));
+      const existingCount = Array.from(ephemeridesStore.values()).filter((r) =>
+        scope === 'month' ? r.month === targetMonth : r.year === targetYear
+      ).length;
+      return { scope, targetMonth, targetYear, existingCount };
+    },
+    async createEphemeris(args) {
+      const { sessionToken, operationGrant, ...rest } = args;
+      await verifyAndConsumeGrant(
+        sessionToken,
+        'adminEphemerides:createEphemeris',
+        operationGrant,
+        rest
+      );
+      const id = `eph-${ephemeridesStore.size + 1}`;
+      const monthDay = `${String(args.month).padStart(2, '0')}-${String(args.day).padStart(2, '0')}`;
+      const status = args.status ?? 'publicado';
+      ephemeridesStore.set(id, {
+        _id: id,
+        month: args.month,
+        day: args.day,
+        monthDay,
+        ...(args.year !== undefined ? { year: args.year } : {}),
+        title: args.title,
+        text: args.text,
+        ...(args.source ? { source: args.source } : {}),
+        stableKey: `${monthDay}|${args.year ?? ''}|${args.title.toLowerCase()}`,
+        contentHash: `${monthDay}:${args.year ?? ''}:${args.title}:${args.text}`,
+        sortKeyYear: args.year ?? 999999,
+        status,
+        revision: 1,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+      ephemerisMetaRev += 1;
+      return { id, revision: ephemerisMetaRev };
+    },
+    async updateEphemeris(args) {
+      const { sessionToken, operationGrant, ...rest } = args;
+      await verifyAndConsumeGrant(
+        sessionToken,
+        'adminEphemerides:updateEphemeris',
+        operationGrant,
+        rest
+      );
+      const prev = ephemeridesStore.get(args.ephemerisId);
+      assert.ok(prev, 'ephemeris debe existir');
+      ephemeridesStore.set(args.ephemerisId, {
+        ...prev,
+        ...rest,
+        revision: prev.revision + 1,
+        updatedAt: Date.now(),
+      });
+      ephemerisMetaRev += 1;
+      return { id: args.ephemerisId, revision: ephemerisMetaRev };
+    },
+    async deleteEphemeris(args) {
+      const { sessionToken, operationGrant, ...rest } = args;
+      await verifyAndConsumeGrant(
+        sessionToken,
+        'adminEphemerides:deleteEphemeris',
+        operationGrant,
+        rest
+      );
+      ephemeridesStore.delete(args.ephemerisId);
+      ephemerisMetaRev += 1;
+      return { removed: true, revision: ephemerisMetaRev };
+    },
+    async importEphemeridesBatch(args) {
+      const { sessionToken, operationGrant, ...rest } = args;
+      await verifyAndConsumeGrant(
+        sessionToken,
+        'adminEphemerides:importEphemeridesBatch',
+        operationGrant,
+        rest
+      );
+      let created = 0;
+      let updated = 0;
+      let skipped = 0;
+      let deleted = 0;
+      if (args.mode === 'replace_month' || args.mode === 'replace_year') {
+        const matches = Array.from(ephemeridesStore.values()).filter((r) =>
+          args.mode === 'replace_month' ? r.month === args.targetMonth : r.year === args.targetYear
+        );
+        if (matches.length !== args.expectedDeleteCount) {
+          throw new Error('SCOPE_COUNT_MISMATCH');
+        }
+        for (const m of matches) {
+          ephemeridesStore.delete(m._id);
+          deleted += 1;
+        }
+      }
+      for (const item of args.items) {
+        const monthDay = `${String(item.month).padStart(2, '0')}-${String(item.day).padStart(2, '0')}`;
+        const stableKey = `${monthDay}|${item.year ?? ''}|${item.title.toLowerCase()}`;
+        const contentHash = `${monthDay}:${item.year ?? ''}:${item.title}:${item.text}`;
+        const existing = Array.from(ephemeridesStore.values()).find(
+          (r) => r.stableKey === stableKey
+        );
+        if (!existing) {
+          const id = `eph-${ephemerisMetaRev}-${created + 1}`;
+          ephemeridesStore.set(id, {
+            _id: id,
+            month: item.month,
+            day: item.day,
+            monthDay,
+            ...(item.year !== undefined ? { year: item.year } : {}),
+            title: item.title,
+            text: item.text,
+            ...(item.source ? { source: item.source } : {}),
+            stableKey,
+            contentHash,
+            sortKeyYear: item.year ?? 999999,
+            status: item.status ?? 'publicado',
+            revision: 1,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          });
+          created += 1;
+        } else if (existing.contentHash === contentHash) {
+          skipped += 1;
+        } else {
+          ephemeridesStore.set(existing._id, {
+            ...existing,
+            text: item.text,
+            contentHash,
+            revision: existing.revision + 1,
+            updatedAt: Date.now(),
+          });
+          updated += 1;
+        }
+      }
+      if (created > 0 || updated > 0 || deleted > 0) ephemerisMetaRev += 1;
+      const all = Array.from(ephemeridesStore.values());
+      return {
+        mode: args.mode,
+        created,
+        updated,
+        skipped,
+        deleted,
+        revision: ephemerisMetaRev,
+        totalCount: all.length,
+        publishedCount: all.filter((r) => r.status === 'publicado').length,
+      };
+    },
   };
 
   // Navegador 1
@@ -2111,6 +2294,87 @@ async function runFullDeviceAuthAndEditorialMockTests() {
         onProgress: () => undefined,
       }),
     /Duplicado detectado/
+  );
+
+  // Pruebas firmadas completas de Efemérides (CRUD + import idempotente + reemplazo con verificación de ámbito)
+  const ephCreated = await deviceAuth2.authorizedCreateEphemeris({
+    sessionToken: sessPwd.sessionToken,
+    month: 2,
+    day: 29,
+    year: 1980,
+    title: 'Prueba bisiesta',
+    text: 'Texto inicial de prueba.',
+  });
+  await deviceAuth2.authorizedUpdateEphemeris({
+    sessionToken: sessPwd.sessionToken,
+    ephemerisId: ephCreated.id,
+    month: 2,
+    day: 29,
+    year: 1980,
+    title: 'Prueba bisiesta',
+    text: 'Texto actualizado de prueba.',
+    status: 'publicado',
+  });
+  const upsertRes1 = await deviceAuth2.authorizedImportEphemeridesBatch({
+    sessionToken: sessPwd.sessionToken,
+    mode: 'upsert',
+    items: [
+      { month: 5, day: 19, year: 1895, title: 'Hecho A', text: 'Detalle A' },
+      { month: 5, day: 19, title: 'Hecho sin año', text: 'Detalle B' },
+    ],
+  });
+  assert.equal(upsertRes1.created, 2);
+  const upsertRes2 = await deviceAuth2.authorizedImportEphemeridesBatch({
+    sessionToken: sessPwd.sessionToken,
+    mode: 'upsert',
+    items: [
+      { month: 5, day: 19, year: 1895, title: 'Hecho A', text: 'Detalle A' },
+    ],
+  });
+  assert.equal(upsertRes2.skipped, 1);
+  // Mismatch de expectedDeleteCount debe ser bloqueado
+  await assert.rejects(
+    () =>
+      deviceAuth2.authorizedImportEphemeridesBatch({
+        sessionToken: sessPwd.sessionToken,
+        mode: 'replace_month',
+        targetMonth: 5,
+        expectedDeleteCount: 99,
+        items: [{ month: 5, day: 1, title: 'Nuevo mayo', text: 'Texto nuevo' }],
+      }),
+    /SCOPE_COUNT_MISMATCH/
+  );
+  const replaceRes = await deviceAuth2.authorizedImportEphemeridesBatch({
+    sessionToken: sessPwd.sessionToken,
+    mode: 'replace_month',
+    targetMonth: 5,
+    expectedDeleteCount: 2,
+    items: [{ month: 5, day: 1, title: 'Nuevo mayo', text: 'Texto nuevo' }],
+  });
+  assert.equal(replaceRes.deleted, 2);
+  assert.equal(replaceRes.created, 1);
+  // El registro de febrero 29 permanece intacto tras reemplazar mayo
+  const ephSummary = await mockBackend.getEphemeridesSummary({
+    sessionToken: sessPwd.sessionToken,
+  });
+  assert.equal(ephSummary.countsByMonth[1], 1);
+  assert.equal(ephSummary.countsByMonth[4], 1);
+  await deviceAuth2.authorizedDeleteEphemeris({
+    sessionToken: sessPwd.sessionToken,
+    ephemerisId: ephCreated.id,
+  });
+
+  assert.ok(
+    capturedOperations.some((op) => op.operation === 'adminEphemerides:createEphemeris')
+  );
+  assert.ok(
+    capturedOperations.some((op) => op.operation === 'adminEphemerides:updateEphemeris')
+  );
+  assert.ok(
+    capturedOperations.some((op) => op.operation === 'adminEphemerides:importEphemeridesBatch')
+  );
+  assert.ok(
+    capturedOperations.some((op) => op.operation === 'adminEphemerides:deleteEphemeris')
   );
 
   console.log(

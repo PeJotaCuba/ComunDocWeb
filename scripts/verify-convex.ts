@@ -1,4 +1,19 @@
 import assert from 'node:assert/strict';
+import {
+  computeEphemerisContentHash,
+  compareEphemerides,
+  formatMonthDay,
+  getHavanaCivilDate,
+  isValidEphemerisDate,
+  MAX_EPHEMERIS_IMPORT_BATCH,
+  MAX_EPHEMERIS_TEXT_LENGTH,
+  MAX_EPHEMERIS_TITLE_LENGTH,
+  parseEphemeridesTxt,
+  SAMPLE_EPHEMERIDES_BLOCKS_TXT,
+  SAMPLE_EPHEMERIDES_PIPE_TXT,
+  validateEphemerisInput,
+} from '../convex/lib/ephemeridesRules';
+import { computeEphemerisImportPreview } from '../src/lib/ephemerides';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -569,11 +584,207 @@ function runDeployScriptGuardTests() {
   console.log('PASS deploy_script_guard_tests');
 }
 
+async function runEphemeridesRulesAndContractTests() {
+  // 1) Fecha civil en America/Havana (nunca corte UTC)
+  // 2027-01-02T03:30:00Z = 2027-01-01 22:30:00 EST en La Habana (UTC-5)
+  const havanaNight = getHavanaCivilDate(Date.parse('2027-01-02T03:30:00Z'));
+  assert.equal(havanaNight.isoDate, '2027-01-01');
+  assert.equal(havanaNight.month, 1);
+  assert.equal(havanaNight.day, 1);
+  assert.equal(havanaNight.monthDay, '01-01');
+  assert.equal(havanaNight.timeZone, 'America/Havana');
+
+  // 2027-01-02T05:05:00Z = 2027-01-02 00:05:00 EST en La Habana
+  const havanaAfterMidnight = getHavanaCivilDate(Date.parse('2027-01-02T05:05:00Z'));
+  assert.equal(havanaAfterMidnight.isoDate, '2027-01-02');
+
+  // 2) Validación de fechas (incluye 29 de febrero; rechaza 30/02, 31/04, 13/01)
+  assert.equal(isValidEphemerisDate(2, 29), true);
+  assert.equal(isValidEphemerisDate(2, 30), false);
+  assert.equal(isValidEphemerisDate(4, 31), false);
+  assert.equal(isValidEphemerisDate(13, 1), false);
+  assert.equal(isValidEphemerisDate(0, 10), false);
+  assert.equal(formatMonthDay(2, 29), '02-29');
+
+  // 3) Límites de título/texto/año
+  assert.equal(
+    validateEphemerisInput({
+      month: 5,
+      day: 19,
+      year: 1895,
+      title: 'A'.repeat(MAX_EPHEMERIS_TITLE_LENGTH + 1),
+      text: 'Texto válido',
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateEphemerisInput({
+      month: 5,
+      day: 19,
+      year: 2500,
+      title: 'Título válido',
+      text: 'Texto válido',
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateEphemerisInput({
+      month: 5,
+      day: 19,
+      title: 'Título válido',
+      text: 'B'.repeat(MAX_EPHEMERIS_TEXT_LENGTH + 1),
+    }).ok,
+    false
+  );
+
+  // 4) Muestras descargables parsean limpiamente con autodetección
+  const sampleBlocks = parseEphemeridesTxt(SAMPLE_EPHEMERIDES_BLOCKS_TXT);
+  assert.equal(sampleBlocks.detectedFormat, 'blocks');
+  assert.equal(sampleBlocks.errors.length, 0);
+  assert.equal(sampleBlocks.items.length, 3);
+  assert.ok(sampleBlocks.items.some((i) => i.month === 2 && i.day === 29 && i.year === undefined));
+  assert.ok(sampleBlocks.items[0]!.text.includes('\n'));
+
+  const samplePipe = parseEphemeridesTxt(SAMPLE_EPHEMERIDES_PIPE_TXT);
+  assert.equal(samplePipe.detectedFormat, 'pipe');
+  assert.equal(samplePipe.errors.length, 0);
+  assert.equal(samplePipe.items.length, 3);
+  assert.ok(samplePipe.items.some((i) => i.text.includes('\n')));
+
+  // 5) BOM, CRLF, tildes, fecha en español, duplicados idénticos vs conflicto
+  const blockWithExtras = `\uFEFFDD/MM: 28 de enero\r\nAÑO: 1853\r\nTÍTULO: Evento histórico de prueba\r\nTEXTO: Línea 1 con ñ y tildes áéíóú.\r\nLínea 2 conservada.\r\n---\r\nFECHA: 28/01\r\nAÑO: 1853\r\nTÍTULO: Evento histórico de prueba\r\nTEXTO: Línea 1 con ñ y tildes áéíóú.\r\nLínea 2 conservada.\r\n---\r\nDD/MM: 28/01\r\nAÑO:\r\nTÍTULO: Registro sin año\r\nTEXTO: Debe quedar al final del día.\r\n---\r\nDD/MM: 28/01\r\nAÑO: 1800\r\nTÍTULO: Registro más antiguo\r\nTEXTO: Debe ir primero.\r\n`;
+  const parsedBlocks = parseEphemeridesTxt(blockWithExtras);
+  assert.equal(parsedBlocks.errors.length, 0);
+  assert.equal(parsedBlocks.skippedIdenticalInFile, 1);
+  assert.equal(parsedBlocks.warnings.length, 1);
+  assert.equal(parsedBlocks.items.length, 3);
+  assert.deepEqual(
+    parsedBlocks.items.map((i) => i.year ?? null),
+    [1800, 1853, null]
+  );
+
+  // Conflicto de clave dentro del mismo archivo (pipe) bloquea importación
+  const conflictPipe = [
+    '10/10|1868|Evento duplicado|Texto versión A.|',
+    '10/10|1868|Evento duplicado|Texto versión B distinta.|',
+  ].join('\n');
+  const parsedConflict = parseEphemeridesTxt(conflictPipe);
+  assert.ok(parsedConflict.errors.some((e) => e.code === 'DUPLICATE_IN_FILE_CONFLICT'));
+
+  // Fecha inválida en pipe reporta línea exacta
+  const badDatePipe = [
+    '# comentario',
+    '30/02|1999|Fecha imposible|No debe pasar.|',
+    '15/03|abc|Año malo|No debe pasar.|',
+    '15/03|1878|Solo tres columnas',
+  ].join('\n');
+  const parsedBad = parseEphemeridesTxt(badDatePipe);
+  assert.equal(parsedBad.items.length, 0);
+  assert.equal(parsedBad.errors.length, 3);
+  assert.deepEqual(
+    parsedBad.errors.map((e) => e.line),
+    [2, 3, 4]
+  );
+  assert.deepEqual(
+    parsedBad.errors.map((e) => e.code),
+    ['INVALID_DATE', 'INVALID_YEAR', 'INVALID_FORMAT']
+  );
+
+  // Límite de lote
+  const hugeLines = Array.from(
+    { length: MAX_EPHEMERIS_IMPORT_BATCH + 2 },
+    (_, i) => `${(i % 28) + 1}/${(i % 12) + 1}|${1800 + (i % 200)}|Registro ${i}|Detalle de prueba ${i}.|`
+  ).join('\n');
+  const parsedHuge = parseEphemeridesTxt(hugeLines);
+  assert.ok(parsedHuge.errors.some((e) => e.code === 'BATCH_LIMIT_EXCEEDED'));
+
+  // 6) Previsualización idempotente (crear / actualizar / omitir)
+  const firstEntry = parsedBlocks.items[0]!;
+  const secondEntry = parsedBlocks.items[1]!;
+  const firstHash = await computeEphemerisContentHash(firstEntry);
+  const secondDifferentHash = await computeEphemerisContentHash({
+    ...secondEntry,
+    text: 'Texto previo diferente',
+  });
+  const preview = await computeEphemerisImportPreview({
+    parsedItems: parsedBlocks.items,
+    existingRecords: [
+      {
+        _id: 'eph-1',
+        ...firstEntry,
+        contentHash: firstHash,
+        revision: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        _id: 'eph-2',
+        ...secondEntry,
+        contentHash: secondDifferentHash,
+        revision: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+  });
+  assert.equal(preview.toSkip, 1);
+  assert.equal(preview.toUpdate, 1);
+  assert.equal(preview.toCreate, 1);
+
+  // Orden determinista explícito
+  const sortedYears = [
+    { month: 1, day: 1, title: 'Sin año', year: undefined },
+    { month: 1, day: 1, title: 'Año 1959', year: 1959 },
+    { month: 1, day: 1, title: 'Año 1853', year: 1853 },
+  ].sort(compareEphemerides);
+  assert.deepEqual(
+    sortedYears.map((x) => x.year ?? null),
+    [1853, 1959, null]
+  );
+
+  // 7) Auditoría de seguridad en convex/adminEphemerides.ts y convex/ephemerides.ts
+  const adminEphSrc = fs.readFileSync(path.resolve('convex/adminEphemerides.ts'), 'utf8');
+  const expectedOps = [
+    'createEphemeris',
+    'updateEphemeris',
+    'deleteEphemeris',
+    'importEphemeridesBatch',
+  ];
+  const mutMatches = [...adminEphSrc.matchAll(/export const ([A-Za-z0-9_]+)\s*=\s*mutation\(\{/g)];
+  assert.deepEqual(
+    mutMatches.map((m) => m[1]!),
+    expectedOps
+  );
+  for (let i = 0; i < mutMatches.length; i += 1) {
+    const name = mutMatches[i]![1]!;
+    const start = mutMatches[i]!.index!;
+    const end = i + 1 < mutMatches.length ? mutMatches[i + 1]!.index! : adminEphSrc.length;
+    const block = adminEphSrc.slice(start, end);
+    assert.ok(block.includes('operationGrant: v.optional(v.string())'));
+    assert.ok(block.includes(`"adminEphemerides:${name}"`));
+    assert.ok(block.includes('requirePrivilegedMutation('));
+  }
+  assert.ok(adminEphSrc.includes('SCOPE_COUNT_MISMATCH'));
+  assert.ok(adminEphSrc.includes('SCOPE_ITEM_MISMATCH'));
+
+  const publicEphSrc = fs.readFileSync(path.resolve('convex/ephemerides.ts'), 'utf8');
+  assert.ok(publicEphSrc.includes('export const getMeta = query('));
+  assert.ok(publicEphSrc.includes('export const getToday = query('));
+  assert.ok(publicEphSrc.includes('export const getByDate = query('));
+  assert.ok(publicEphSrc.includes('export const listByMonth = query('));
+  assert.ok(publicEphSrc.includes('export const listAllPublishedCompact = query('));
+  assert.ok(publicEphSrc.includes('getHavanaCivilDate'));
+  assert.ok(!publicEphSrc.includes('adminUsers') && !publicEphSrc.includes('adminSessions'));
+
+  console.log('PASS convex_ephemerides_rules_parser_and_security_tests');
+}
+
 async function main() {
   await runCryptoAndHashParityTests();
   runSecurityRulesTests();
   runAuthorPortraitsParityTests();
   runPrivilegedMutationsAuditTests();
+  await runEphemeridesRulesAndContractTests();
   runDeployScriptGuardTests();
 }
 

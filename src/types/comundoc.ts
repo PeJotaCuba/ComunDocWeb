@@ -587,3 +587,104 @@ export interface QueueItem {
   validationErrors: string[];
   validationWarnings: string[];
 }
+
+export type EphemerisStatus = 'borrador' | 'publicado' | 'archivado';
+export type EphemerisImportMode = 'upsert' | 'replace_month' | 'replace_year';
+
+export interface EphemerisRecord {
+  _id: string;
+  month: number;
+  day: number;
+  monthDay: string;
+  year?: number;
+  title: string;
+  text: string;
+  source?: string;
+  stableKey: string;
+  contentHash: string;
+  sortKeyYear: number;
+  status: EphemerisStatus;
+  revision: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface EphemerisSummary {
+  revision: number;
+  totalCount: number;
+  publishedCount: number;
+  draftCount: number;
+  archivedCount: number;
+  countsByMonth: number[];
+  daysCoveredCount: number;
+  todayHavana: {
+    year: number;
+    month: number;
+    day: number;
+    monthDay: string;
+    isoDate: string;
+    timeZone: string;
+  };
+  timeZone: string;
+  updatedAt: number;
+}
+
+export interface EphemerisListResult {
+  items: EphemerisRecord[];
+  totalMatched: number;
+  dayCountsInMonth: Record<number, number>;
+}
+
+export interface CreateEphemerisArgs {
+  sessionToken: string;
+  month: number;
+  day: number;
+  year?: number;
+  title: string;
+  text: string;
+  source?: string;
+  status?: EphemerisStatus;
+}
+
+export interface UpdateEphemerisArgs {
+  sessionToken: string;
+  ephemerisId: string;
+  month: number;
+  day: number;
+  year?: number;
+  title: string;
+  text: string;
+  source?: string;
+  status: EphemerisStatus;
+}
+
+export interface EphemerisImportItemInput {
+  month: number;
+  day: number;
+  year?: number;
+  title: string;
+  text: string;
+  source?: string;
+  status?: EphemerisStatus;
+}
+
+export interface ImportEphemeridesBatchArgs {
+  sessionToken: string;
+  mode: EphemerisImportMode;
+  targetMonth?: number;
+  targetYear?: number;
+  expectedDeleteCount?: number;
+  items: EphemerisImportItemInput[];
+}
+
+export interface ImportEphemeridesBatchResult {
+  mode: EphemerisImportMode;
+  created: number;
+  updated: number;
+  skipped: number;
+  deleted: number;
+  revision: number;
+  totalCount: number;
+  publishedCount: number;
+}
+
